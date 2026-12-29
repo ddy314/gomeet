@@ -113,8 +113,16 @@ func (a *app) roomView() {
 				warning = a.audioError.Get()
 			}
 			for _, p := range state.Others {
-				if p.Status == meeting.Failed && warning == "" {
-					warning = "有成员无法直连。请尝试切换网络后重新加入。"
+				if warning != "" {
+					break
+				}
+				switch p.Status {
+				case meeting.Failed:
+					warning = "语音连接失败，请检查网络后重新加入。"
+				case meeting.NeedsUpdate:
+					warning = "无法直连，请让对方更新 GoMeet 后重新加入，才能使用中继。"
+				case meeting.RelayFailed:
+					warning = "语音中继连接失败，请检查信令服务器和网络后重新加入。"
 				}
 			}
 			if warning != "" {
@@ -197,7 +205,11 @@ func participant(member meeting.Participant, index int) {
 		avatar(member, index)
 		nameTag(member, index == 0)
 		if member.Status != "" && member.Status != meeting.Connected {
-			ui.Text(member.Status).Style(s.Position(s.Absolute), s.Right(14), s.Top(12), s.TextColor(s.Hex("#ffcf91")), s.FontSize(13))
+			color := s.Hex("#ffcf91")
+			if member.Status == meeting.Relayed {
+				color = mint
+			}
+			ui.Text(member.Status).Style(s.Position(s.Absolute), s.Right(14), s.Top(12), s.TextColor(color), s.FontSize(13))
 		}
 	})
 }

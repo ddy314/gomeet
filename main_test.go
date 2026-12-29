@@ -129,6 +129,14 @@ func TestDesktop(t *testing.T) {
 	if !tt.HasText("打开麦克风") {
 		t.Fatal(tt.Texts())
 	}
+	click(t, tt, "设置")
+	click(t, tt, "网络")
+	click(t, tt, "优先使用中继")
+	shot(t, tt, "room-network")
+	click(t, tt, "保存")
+	waitText(t, tt, meeting.Relayed)
+	waitText(t, other, meeting.Relayed)
+	shot(t, tt, "room-relayed")
 	click(t, tt, "结束会议")
 	if !tt.HasText("确认结束") {
 		t.Fatal(tt.Texts())
@@ -277,6 +285,7 @@ func TestSettingsNavigation(t *testing.T) {
 	click(t, tt, "网络")
 	click(t, tt, "信令地址")
 	tt.Type("https://example.org")
+	click(t, tt, "优先使用中继")
 	click(t, tt, "音频")
 	waitText(t, tt, "USB 麦克风")
 	click(t, tt, "保存")
@@ -285,7 +294,7 @@ func TestSettingsNavigation(t *testing.T) {
 	if err != nil || json.Unmarshal(buf, &saved) != nil {
 		t.Fatal(err, string(buf))
 	}
-	if saved.Server != "wss://example.org" || saved.Microphone != "usb" || saved.General != (generalOptions{StartUnmuted: true, HideTimer: true, ConfirmLeave: true}) {
+	if !saved.PreferRelay || saved.Server != "wss://example.org" || saved.Microphone != "usb" || saved.General != (generalOptions{StartUnmuted: true, HideTimer: true, ConfirmLeave: true}) {
 		t.Fatal(saved)
 	}
 	if !a.micOn.Peek() || !tt.HasText("入会时开麦") {

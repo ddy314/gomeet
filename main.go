@@ -29,11 +29,12 @@ type generalOptions struct {
 }
 
 type preferences struct {
-	General    generalOptions `json:"general,omitzero"`
-	Name       string         `json:"name"`
-	Server     string         `json:"server"`
-	Microphone string         `json:"microphone,omitempty"`
-	Speaker    string         `json:"speaker,omitempty"`
+	PreferRelay bool           `json:"preferRelay,omitempty"`
+	General     generalOptions `json:"general,omitzero"`
+	Name        string         `json:"name"`
+	Server      string         `json:"server"`
+	Microphone  string         `json:"microphone,omitempty"`
+	Speaker     string         `json:"speaker,omitempty"`
 }
 
 func main() {
@@ -71,6 +72,7 @@ func main() {
 }
 
 type app struct {
+	preferRelay                  bool
 	audio                        *ui.Signal[meeting.Audio]
 	settings                     *ui.Signal[string]
 	general                      *ui.Signal[generalOptions]
@@ -88,8 +90,9 @@ type app struct {
 
 func newApp(p preferences, file string) *app {
 	return &app{
-		audio:   ui.NewSignal(meeting.Audio{Microphone: p.Microphone, Speaker: p.Speaker}),
-		general: ui.NewSignal(p.General), audioError: ui.NewSignal(""), listDevices: meeting.ListDevices,
+		preferRelay: p.PreferRelay,
+		audio:       ui.NewSignal(meeting.Audio{Microphone: p.Microphone, Speaker: p.Speaker}),
+		general:     ui.NewSignal(p.General), audioError: ui.NewSignal(""), listDevices: meeting.ListDevices,
 		file: file, name: ui.NewSignal(p.Name), server: ui.NewSignal(p.Server), input: ui.NewSignal(""),
 		errText: ui.NewSignal(""), settings: ui.NewSignal(""), micOn: ui.NewSignal(p.General.StartUnmuted),
 		busy: ui.NewSignal(false), inCall: ui.NewSignal(false), state: ui.NewSignal(&meeting.State{}),
@@ -98,7 +101,10 @@ func newApp(p preferences, file string) *app {
 }
 
 func (a *app) preferences() preferences {
-	return preferences{Name: strings.TrimSpace(a.name.Peek()), Server: a.server.Peek(), Microphone: a.audio.Peek().Microphone, Speaker: a.audio.Peek().Speaker, General: a.general.Peek()}
+	return preferences{
+		Name: strings.TrimSpace(a.name.Peek()), Server: a.server.Peek(), PreferRelay: a.preferRelay,
+		Microphone: a.audio.Peek().Microphone, Speaker: a.audio.Peek().Speaker, General: a.general.Peek(),
+	}
 }
 
 func (a *app) save(p preferences) error {
@@ -135,7 +141,10 @@ func (a *app) connect(create bool) {
 	if a.session != nil {
 		return
 	}
-	config := meeting.Config{Create: create, Name: a.name.Peek(), Input: a.input.Peek(), Server: a.server.Peek(), MicOn: a.micOn.Peek(), Audio: a.audio.Peek()}
+	config := meeting.Config{
+		Create: create, Name: a.name.Peek(), Input: a.input.Peek(), Server: a.server.Peek(),
+		MicOn: a.micOn.Peek(), Audio: a.audio.Peek(), PreferRelay: a.preferRelay,
+	}
 	if _, err := config.Resolve(); err != nil {
 		a.errText.Set(err.Error())
 		return

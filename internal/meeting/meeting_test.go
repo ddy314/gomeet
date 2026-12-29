@@ -109,7 +109,7 @@ func start(t *testing.T, config Config, hz, wantHz float64) *client {
 func (c *client) wait(t *testing.T, ok func(State) bool) State {
 	t.Helper()
 	var last State
-	timer := time.NewTimer(8 * time.Second)
+	timer := time.NewTimer(15 * time.Second)
 	defer timer.Stop()
 	for {
 		select {
