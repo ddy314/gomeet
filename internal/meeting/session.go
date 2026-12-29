@@ -43,19 +43,20 @@ type State struct {
 }
 
 type Session struct {
-	commands chan func(*room) error
-	done     chan struct{}
-	backend  audiocapture.Backend
-	input    gain
-	mixer    mixer
-	play     func(context.Context, *speaker)
-	capture  screenInput
-	encode   encoderFunc
-	loopback loopback.Capture
+	commands   chan func(*room) error
+	done       chan struct{}
+	backend    audiocapture.Backend
+	input      gain
+	mixer      mixer
+	play       func(context.Context, *speaker)
+	capture    screenInput
+	encode     encoderFunc
+	loopback   loopback.Capture
+	writeMedia func(*relay.Conn, message) error
 }
 
 func New() *Session {
-	return &Session{encode: vcodec.Encode, capture: capture.Stream, loopback: loopback.Stream, commands: make(chan func(*room) error, 16), done: make(chan struct{})}
+	return &Session{writeMedia: (*relay.Conn).Send, encode: vcodec.Encode, capture: capture.Stream, loopback: loopback.Stream, commands: make(chan func(*room) error, 16), done: make(chan struct{})}
 }
 
 // Keep changes ordered. Coalescing disable + enable into a single event
@@ -94,6 +95,7 @@ type room struct {
 	vq              videoQueue
 	outgoing        chan message
 	media           chan queuedMedia
+	repairs         chan queuedMedia
 	me              Member
 	mic             *microphone
 	micEpoch        atomic.Uint64
@@ -123,7 +125,7 @@ func (s *Session) Run(parent context.Context, c Config, notify func(State)) erro
 	}
 	r := &room{
 		ctx: ctx, session: s, mixer: &s.mixer, audio: c.Audio, notify: notify, invite: invite, conn: conn, track: track,
-		outgoing: make(chan message, 128), media: make(chan queuedMedia, 64), me: welcome.Member, peers: make(map[string]*peer),
+		outgoing: make(chan message, 128), media: make(chan queuedMedia, 64), repairs: make(chan queuedMedia, 12), me: welcome.Member, peers: make(map[string]*peer),
 	}
 	if err := r.prepareVideo(); err != nil {
 		return err
@@ -276,10 +278,15 @@ func (r *room) handle(msg message) error {
 	case "mute":
 		if p := r.peers[msg.From]; p != nil {
 			p.Muted = msg.Muted
+			if p.Muted {
+				// Live datagrams from a quick unmute can arrive ahead of
+				// the ordered mute signal. Never advance past their epoch.
+				p.voice.rx = incomingVoice{epoch: p.voice.rx.epoch}
+			}
 		}
 	case "media":
 		if p := r.peers[msg.From]; p != nil && p.link != nil && len(msg.Packet) > 0 && len(msg.Packet) <= relay.MaxPacket {
-			p.link.deliver(msg.Packet)
+			r.receiveMedia(p, msg.Packet)
 		}
 	case "signal":
 		if p := r.peers[msg.From]; p != nil && !p.failed {
@@ -294,6 +301,10 @@ func (r *room) handle(msg message) error {
 
 func (r *room) loop() error {
 	incoming := r.conn.Events(r.ctx)
+	go r.sendMedia(r.media)
+	go r.sendMedia(r.repairs)
+	repairTick := time.NewTicker(30 * time.Millisecond)
+	defer repairTick.Stop()
 	ticker := time.NewTicker(120 * time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -317,20 +328,15 @@ func (r *room) loop() error {
 		select {
 		case <-r.ctx.Done():
 			return nil
+		case now := <-repairTick.C:
+			r.checkSpeech(now)
+			continue
 		case <-ticker.C:
 		case cause := <-stopped:
 			err = r.micEnded(cause)
 		case cmd := <-r.session.commands:
 			err = cmd(r)
 		case <-r.mixer.wake:
-		case msg := <-r.media:
-			if !msg.current(r) {
-				continue
-			}
-			err = r.send(msg.message)
-			if err == nil {
-				continue
-			}
 		case msg := <-r.outgoing:
 			err = r.send(msg)
 		case msg, ok := <-incoming:

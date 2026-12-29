@@ -3,6 +3,7 @@ package desktop
 import (
 	"context"
 	"image"
+	"math"
 	"runtime"
 	"strconv"
 	"time"
@@ -14,13 +15,12 @@ import (
 )
 
 var (
-	videoIcon    = symbol(`<rect x="2.5" y="5" width="13" height="14" rx="3"/><path d="m15.5 10 6-3.5v11l-6-3.5z"/>`)
-	videoOff     = symbol(`<path d="M3 3l18 18M6 6H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h9a2 2 0 0 0 2-2M10 6h4a2 2 0 0 1 2 2v3l5-3v8l-2-1"/>`)
-	screenIcon   = symbol(`<rect x="2.5" y="3.5" width="19" height="14" rx="2.5"/><path d="M9 21h6m-3-3.5V21m0-7V7m-3 3 3-3 3 3"/>`)
-	stopIcon     = symbol(`<rect x="5" y="5" width="14" height="14" rx="2" fill="currentColor" stroke="none"/>`)
-	sidebarIcon  = symbol(`<rect x="2.5" y="4" width="19" height="16" rx="2.5"/><path d="M15 4v16"/>`)
-	exitFullIcon = symbol(`<path d="M4 9h5V4m6 0v5h5m0 6h-5v5m-6 0v-5H4"/>`)
-	largeIcon    = symbol(`<path d="M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5"/>`)
+	videoIcon   = symbol(`<rect x="2.5" y="5" width="13" height="14" rx="3"/><path d="m15.5 10 6-3.5v11l-6-3.5z"/>`)
+	videoOff    = symbol(`<path d="M3 3l18 18M6 6H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h9a2 2 0 0 0 2-2M10 6h4a2 2 0 0 1 2 2v3l5-3v8l-2-1"/>`)
+	screenIcon  = symbol(`<rect x="2.5" y="3.5" width="19" height="14" rx="2.5"/><path d="M9 21h6m-3-3.5V21m0-7V7m-3 3 3-3 3 3"/>`)
+	stopIcon    = symbol(`<rect x="5" y="5" width="14" height="14" rx="2" fill="currentColor" stroke="none"/>`)
+	sidebarIcon = symbol(`<rect x="2.5" y="4" width="19" height="16" rx="2.5"/><path d="M15 4v16"/>`)
+	largeIcon   = symbol(`<path d="M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5"/>`)
 )
 
 func (a *app) videoControls(open *ui.Signal[bool]) {
@@ -377,46 +377,59 @@ func (p *player) show(fit ui.Fit) {
 	})
 }
 
-// fullscreen reserves the whole content surface for the share. The toolbar
-// floats above it and disappears without changing the picture's geometry.
+// Keep the fullscreen surface free of overlays, even when the pointer moves.
 func (screen *screenView) fullscreen() {
-	c := ui.Current()
-	controls := ui.NewSignal(true)
-	var hide func()
-	var nextReset time.Time
-	reveal := func() {
-		// Coalesce high-rate mouse moves while the toolbar is visible.
-		now := c.Now()
-		if controls.Peek() && now.Before(nextReset) {
-			return
-		}
-		nextReset = now.Add(120 * time.Millisecond)
-		if hide != nil {
-			hide()
-		}
-		controls.Set(true)
-		hide = c.After(2300*time.Millisecond, func() { controls.Set(false) })
-	}
-	reveal()
-	ui.OnCleanup(func() { hide() })
 	zoom := ui.NewSignal(float32(1))
 	x, y := ui.NewSignal(float32(0)), ui.NewSignal(float32(0))
-	setZoom := func(value float32) {
-		zoom.Set(min(3, max(1, value)))
-		x.Set(0)
-		y.Set(0)
-		reveal()
-	}
-	zoomIn := func() { setZoom(zoom.Peek() + .5) }
-	zoomOut := func() { setZoom(zoom.Peek() - .5) }
-	reset := func() { setZoom(1) }
-	ui.Shortcut(ui.Cmd, ui.KeyEqual, zoomIn)
-	ui.Shortcut(ui.Cmd, ui.KeyMinus, zoomOut)
-	ui.Shortcut(ui.Cmd, ui.Key0, reset)
-	var grabX, grabY float32
 	canvas := ui.Box().Style(page, s.Overflow(s.Clip), s.Background(s.Hex("#05070a")), s.TextColor(white),
 		s.When(func() bool { return zoom.Get() > 1 }, s.Cursor(s.CursorGrab)))
-	canvas.OnPointerMove(func(float32, float32) { reveal() }).OnPointer(func(e ui.PointerEvent) {
+
+	// Limit panning to the actual picture, excluding the letterbox bars.
+	pan := func(bounds ui.Rect, dx, dy float32) {
+		w, h := screen.video.bitmap.Size()
+		scale := min(bounds.W/float32(w), bounds.H/float32(h)) * zoom.Peek()
+		maxX := max(0, (float32(w)*scale-bounds.W)/2)
+		maxY := max(0, (float32(h)*scale-bounds.H)/2)
+		x.Set(min(maxX, max(-maxX, dx)))
+		y.Set(min(maxY, max(-maxY, dy)))
+	}
+	// The pose scales around the viewport center. Compensate for the
+	// distance to the pointer so the same image point stays underneath.
+	zoomAt := func(value, px, py float32) {
+		b := canvas.Bounds()
+		// Round off tiny residuals after opposite wheel movements.
+		if value <= 1.00001 {
+			zoom.Set(1)
+			x.Set(0)
+			y.Set(0)
+			return
+		}
+		next := min(3, value)
+		ratio := next / zoom.Peek()
+		zoom.Set(next)
+		px -= b.W / 2
+		py -= b.H / 2
+		pan(b, px+(x.Peek()-px)*ratio, py+(y.Peek()-py)*ratio)
+	}
+	center := func(value float32) {
+		b := canvas.Bounds()
+		zoomAt(value, b.W/2, b.H/2)
+	}
+	ui.Shortcut(ui.Cmd, ui.KeyEqual, func() { center(zoom.Peek() + .5) })
+	ui.Shortcut(ui.Cmd, ui.KeyMinus, func() { center(zoom.Peek() - .5) })
+	ui.Shortcut(ui.Cmd, ui.Key0, func() { center(1) })
+
+	var lastX, lastY float32
+	canvas.OnScroll(func(e ui.ScrollEvent) bool {
+		// Wheel notches and fractional touchpad deltas are both in DIPs.
+		// Use a multiplicative scale, and stop when the fingers lift.
+		if e.DY != 0 && !e.Momentum {
+			zoomAt(zoom.Peek()*float32(math.Exp2(-float64(e.DY)/400)), e.X, e.Y)
+		}
+		return true
+	}).OnPinch(func(e ui.Pinch) {
+		zoomAt(zoom.Peek()*e.Scale, e.X, e.Y)
+	}).OnPointer(func(e ui.PointerEvent) {
 		if e.Button != 0 {
 			return
 		}
@@ -426,35 +439,14 @@ func (screen *screenView) fullscreen() {
 				screen.toggle()
 				return
 			}
-			reveal()
-			grabX, grabY = e.X-x.Peek(), e.Y-y.Peek()
+			lastX, lastY = e.X, e.Y
 		case ui.PointerMove:
-			if zoom.Peek() <= 1 {
-				return
+			if zoom.Peek() > 1 {
+				pan(canvas.Bounds(), x.Peek()+e.X-lastX, y.Peek()+e.Y-lastY)
 			}
-			bounds := canvas.Bounds()
-			w, h := screen.video.bitmap.Size()
-			scale := min(bounds.W/float32(w), bounds.H/float32(h)) * zoom.Peek()
-			maxX := max(0, (float32(w)*scale-bounds.W)/2)
-			maxY := max(0, (float32(h)*scale-bounds.H)/2)
-			x.Set(min(maxX, max(-maxX, e.X-grabX)))
-			y.Set(min(maxY, max(-maxY, e.Y-grabY)))
+			lastX, lastY = e.X, e.Y
 		}
 	}).Children(func() {
 		ui.Box().Style(page, s.Align(s.Center), s.Justify(s.Center), s.Scale(zoom), s.X(x), s.Y(y)).Children(func() { screen.video.show(ui.Contain) })
-		ui.Show(controls, func() {
-			ui.Row().Style(s.Position(s.Absolute), s.Attach(s.AnchorBottom, s.AnchorBottom), s.Bottom(22),
-				s.Padding(7, 10), s.Gap(4), s.Background(s.RGBA(19, 24, 33, .94)), s.Radius(15), s.BorderWidth(1), s.BorderColor(line)).
-				Children(func() {
-					small := s.Of(ghost, s.Width(36), s.Height(36), s.Padding(0), s.FontSize(20))
-					ui.Button("−").Label("缩小").Tooltip("缩小  Ctrl+-").Style(small).OnClick(zoomOut)
-					ui.Button("").Label("适应窗口").Tooltip("适应窗口  Ctrl+0").Style(ghost, s.Width(68), s.Height(36), s.Padding(0), s.FontSize(14)).OnClick(reset).Children(func() {
-						ui.Text(func() string { return strconv.Itoa(int(zoom.Get()*100)) + "%" })
-					})
-					ui.Button("+").Label("放大").Tooltip("放大后可拖动画面  Ctrl+=").Style(small).OnClick(zoomIn)
-					ui.Box().Style(s.Width(1), s.Height(18), s.Background(line), s.Margin(0, 6))
-					action("退出全屏", exitFullIcon, s.Of(ghost, s.Padding(0, 10), s.Height(36), s.FontSize(14)), screen.toggle).Tooltip("退出全屏  Esc")
-				})
-		})
 	})
 }

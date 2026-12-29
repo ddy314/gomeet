@@ -2,8 +2,10 @@ package meeting
 
 import (
 	"context"
+	"errors"
 	"io"
 	"math"
+	"net"
 	"runtime"
 	"sync/atomic"
 	"time"
@@ -22,10 +24,9 @@ const (
 	frameSize    = 960
 	frameTime    = 20 * time.Millisecond
 
-	// Allow a delayed TCP read to deliver half a second of speech at once.
-	// This is a ceiling on the backlog, not the initial playout delay.
+	// Bound TCP bursts and UDP repairs independently of startup delay.
 	streamFrames    = 28
-	datagramFrames  = 8
+	datagramFrames  = 36            // 500 ms blackout plus a round trip and scheduling jitter
 	minPlayoutDelay = 2 * frameTime // wait for one redundant copy plus scheduling jitter
 	maxPlayoutDelay = 4 * frameTime
 )
@@ -199,6 +200,11 @@ type speaker struct {
 	missedSeq     uint16
 
 	ordered     bool
+	priming     bool
+	recovering  bool
+	playedSeq   uint16 // last actual decode, not the speculative PLC cursor
+	playedStamp uint32
+	playedAt    time.Time
 	lastArrival time.Time
 	trimAfter   time.Time
 }
@@ -218,12 +224,40 @@ func newSpeaker(ctx context.Context, m *meter, ordered bool) *speaker {
 func (s *speaker) receive(track *webrtc.TrackRemote) {
 	defer close(s.packets)
 	for {
-		packet, _, err := track.ReadRTP()
+		packet, err := readAudioRTP(s.ctx, track)
 		if err != nil {
 			return
 		}
 		s.pushPacket(packet)
 	}
+}
+
+// ReadRTP also returns errors for individual invalid packets. OnTrack is
+// called once per track, so abandoning its reader would silence the peer
+// until reconnect. Back off on repeated errors from a stalled transport.
+func readAudioRTP(ctx context.Context, track *webrtc.TrackRemote) (*rtp.Packet, error) {
+	return retryAudioRead(ctx, func() (*rtp.Packet, error) {
+		packet, _, err := track.ReadRTP()
+		return packet, err
+	})
+}
+
+func retryAudioRead(ctx context.Context, read func() (*rtp.Packet, error)) (*rtp.Packet, error) {
+	wait := 5 * time.Millisecond
+	for ctx.Err() == nil {
+		packet, err := read()
+		if err == nil || errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) ||
+			errors.Is(err, io.ErrClosedPipe) || errors.Is(err, context.Canceled) {
+			return packet, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(wait):
+			wait = min(2*wait, 100*time.Millisecond)
+		}
+	}
+	return nil, ctx.Err()
 }
 
 func (s *speaker) pushPacket(packet *rtp.Packet) {
@@ -243,19 +277,28 @@ func (s *speaker) pushPacket(packet *rtp.Packet) {
 
 func (s *speaker) queue(p *rtp.Packet) {
 	now := time.Now()
+	window := cap(s.packets)
 	delta := int16(p.SequenceNumber - s.next)
-	window := datagramFrames
-	reset := delta >= datagramFrames && len(s.buffer) == 0
-	if s.ordered {
-		window = streamFrames
-		// A burst only shifts the clock if playback actually ran dry.
-		reset = len(s.buffer) == 0 && now.After(s.deadline)
-		if now.Sub(s.lastArrival) >= 4*frameTime {
-			s.trimAfter = now.Add(5 * time.Second)
+	empty := len(s.buffer) == 0
+	reset := s.deadline.IsZero() || empty && (int(delta) >= window ||
+		s.ordered && now.After(s.deadline) || !s.ordered && s.lost >= 2)
+	fromPlayed := int16(p.SequenceNumber - s.playedSeq)
+	if !s.playedAt.IsZero() && fromPlayed <= 0 {
+		// Ignore delayed copies even after the timer was stopped. An
+		// entirely new sequence space after a prolonged gap is a restart.
+		oldStamp := s.playedStamp + uint32(int32(fromPlayed)*frameSize)
+		if !empty || now.Sub(s.playedAt) < 5*frameTime || int(fromPlayed) > -window || p.Timestamp == oldStamp {
+			return
 		}
-		s.lastArrival = now
+		s.playedAt = time.Time{}
+		reset = true
 	}
-	if s.deadline.IsZero() || reset {
+	if reset {
+		s.priming = true
+		s.recovering = false
+		if !s.lastArrival.IsZero() {
+			_ = s.decoder.Init(sampleRate, 1)
+		}
 		clear(s.buffer)
 		s.next = p.SequenceNumber
 		s.delay = minPlayoutDelay
@@ -263,6 +306,15 @@ func (s *speaker) queue(p *rtp.Packet) {
 		s.missedAt = time.Time{}
 		s.deadline = now.Add(s.delay)
 		s.lost = 0
+	} else if delta < 0 && s.priming && int(delta) > -window {
+		// During the startup cushion a repair can precede the packet
+		// that woke the reader. Rewind only within the bounded window.
+		for seq := range s.buffer {
+			if int(uint16(seq-p.SequenceNumber)) >= window {
+				return
+			}
+		}
+		s.next = p.SequenceNumber
 	} else if delta < 0 {
 		// Only an actual late arrival is evidence that more time would
 		// help. A lost packet, a duplicate or a mute cannot inflate delay.
@@ -289,6 +341,10 @@ func (s *speaker) queue(p *rtp.Packet) {
 			s.next = p.SequenceNumber
 		}
 	}
+	if now.Sub(s.lastArrival) >= 4*frameTime && (s.ordered || reset && !s.lastArrival.IsZero()) {
+		s.trimAfter = now.Add(5 * time.Second)
+	}
+	s.lastArrival = now
 	s.buffer[p.SequenceNumber] = p
 }
 
@@ -352,6 +408,17 @@ func (s *speaker) Read(dst []float32) (int, error) {
 }
 
 func (s *speaker) playFrame(dst []float32) int {
+	s.priming = false
+	if s.buffer[s.next] == nil && s.lost >= 2 && len(s.buffer) > 0 {
+		// Two concealed frames are enough. Skip the remaining empty
+		// sequence range, including across wrap, and play available audio.
+		advance := uint16(cap(s.packets))
+		for seq := range s.buffer {
+			advance = min(advance, seq-s.next)
+		}
+		s.next += advance
+		_ = s.decoder.Init(sampleRate, 1)
+	}
 	p := s.buffer[s.next]
 	now := time.Now()
 	if p == nil && !s.ordered && s.delay+frameTime <= s.target && now.Before(s.trimAfter) {
@@ -374,23 +441,41 @@ func (s *speaker) playFrame(dst []float32) int {
 	if p != nil {
 		if n, err := s.decoder.DecodeToFloat32(p.Payload, dst); err == nil && n == frameSize {
 			s.lost = 0
+			s.playedAt, s.playedSeq, s.playedStamp = now, p.SequenceNumber, p.Timestamp
 			if s.lastDecoded != nil {
 				s.lastDecoded.Store(now.UnixMilli())
 			}
 			s.meter.observe(dst)
-			// Once arrivals have settled, recover latency gradually during
-			// quiet passages. Shorten the PCM and its schedule together.
-			excess := len(s.buffer) >= 4
-			if !s.ordered {
-				excess = len(s.buffer) > 0 && s.delay > minPlayoutDelay
+			// After a repair burst, trim only quiet frames with consecutive
+			// packets already waiting. Shorten PCM and schedule together.
+			// A regular computer-audio bundle can contain five frames.
+			// Require a larger burst before reducing the normal cushion.
+			if len(s.buffer) >= 8 {
+				if !s.recovering && !s.ordered {
+					s.trimAfter = now.Add(500 * time.Millisecond)
+				}
+				s.recovering = true
+			} else if len(s.buffer) < 4 {
+				s.recovering = false
 			}
-			if excess && now.After(s.trimAfter) && quiet(dst) {
-				if !s.ordered {
+			excess := (s.ordered || s.recovering) && len(s.buffer) >= 4 &&
+				s.buffer[s.next] != nil && s.buffer[s.next+1] != nil
+			if !s.ordered && s.delay > minPlayoutDelay {
+				excess = s.buffer[s.next] != nil
+			}
+			if excess && !now.Before(s.trimAfter) && quiet(dst) {
+				if !s.ordered && s.delay > minPlayoutDelay {
 					s.delay -= frameTime / 2
 					s.target = s.delay
 				}
 				s.deadline = s.deadline.Add(-frameTime / 2)
-				s.trimAfter = now.Add(200 * time.Millisecond)
+				interval := 200 * time.Millisecond
+				if s.recovering && !s.ordered {
+					// With a repair backlog shorten at most every other
+					// silent frame. Do not change pitch or cut speech.
+					interval = 30 * time.Millisecond
+				}
+				s.trimAfter = now.Add(interval)
 				return n / 2
 			}
 			return n

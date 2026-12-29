@@ -1,6 +1,7 @@
 package desktop
 
 import (
+	"bytes"
 	"context"
 	"image"
 	"image/color"
@@ -89,6 +90,9 @@ func TestScreenFullscreen(t *testing.T) {
 	fill(img.Rect, color.RGBA{30, 115, 210, 255})
 	fill(image.Rect(0, 0, 40, 720), color.RGBA{200, 20, 10, 255})
 	fill(image.Rect(1240, 0, 1280, 720), color.RGBA{0, 220, 90, 255})
+	// An off-center marker lets us distinguish pointer-anchored zoom
+	// from magnification around the viewport's center.
+	fill(image.Rect(315, 175, 325, 185), color.RGBA{255, 255, 255, 255})
 	who := meeting.Participant{Member: meeting.Member{Name: "林溪", ID: "b"}, Status: meeting.Connected, Screen: meeting.NewPicture(img)}
 	state := meeting.State{Self: meeting.Participant{Member: meeting.Member{Name: "小夏", ID: "a"}}, Invite: meeting.Invite{Code: "123456789"}, Others: []meeting.Participant{who}}
 	a.state.Set(&state)
@@ -107,7 +111,17 @@ func TestScreenFullscreen(t *testing.T) {
 	check(true)
 	tt.Resize(1280, 720)
 	tt.Frame()
-	shot(t, tt, "fullscreen-toolbar")
+	unobstructed := func() {
+		t.Helper()
+		if len(tt.Texts()) != 0 || !bytes.Equal(tt.Image().Pix, img.Pix) {
+			t.Fatalf("fullscreen changed or obstructed the shared image: %v", tt.Texts())
+		}
+	}
+	unobstructed()
+	tt.MoveTo(ui.Point{X: 640, Y: 675})
+	tt.Frame()
+	unobstructed()
+	shot(t, tt, "fullscreen-hover")
 	// Changing speaker activity must keep both the player and fullscreen.
 	speaking := state
 	speaking.Others = []meeting.Participant{who}
@@ -116,33 +130,68 @@ func TestScreenFullscreen(t *testing.T) {
 	tt.Frame()
 	check(true)
 	tt.Advance(3 * time.Second)
-	if tt.HasText("退出全屏") {
-		t.Fatal("toolbar did not hide")
-	}
+	unobstructed()
 	shot(t, tt, "fullscreen")
-	edges := func() bool {
-		image := tt.Image()
-		r, _, _, _ := image.At(5, 5).RGBA()
-		_, g, _, _ := image.At(1275, 715).RGBA()
-		return r > 170*257 && g > 180*257
+	anchor := ui.Point{X: 320, Y: 180}
+	markerWidth := func() int {
+		t.Helper()
+		view := tt.Image()
+		if view.RGBAAt(320, 180).G < 245 {
+			t.Fatal("zoom moved the image under the pointer")
+		}
+		width := 0
+		for x := 0; x < 1280; x++ {
+			if view.RGBAAt(x, 180).G > 245 {
+				width++
+			}
+		}
+		return width
 	}
-	if !edges() {
-		t.Fatal("share was cropped or padded despite matching aspect ratio")
+	tt.MoveTo(anchor)
+	tt.Wheel(anchor, 0, -100, false, 0)
+	if r, _, _, _ := tt.Image().At(5, 180).RGBA(); r >= 170*257 {
+		t.Fatal("wheel did not zoom in")
 	}
-	tt.MoveTo(ui.Point{X: 640, Y: 360})
-	tt.Frame()
-	click(t, tt, "放大")
-	if edges() || !tt.HasText("150%") {
-		t.Fatal("failed to zoom", tt.Texts())
+	for range 3 {
+		tt.Wheel(anchor, 0, -100, false, 0)
+	}
+	if w := markerWidth(); w < 18 || w > 21 {
+		t.Fatalf("wheel zoom width %d", w)
+	}
+	shot(t, tt, "fullscreen-zoom")
+	for range 4 {
+		tt.Wheel(anchor, 0, 100, false, 0)
+	}
+	unobstructed()
+	for range 10 {
+		tt.SendScroll(anchor, ui.ScrollEvent{DY: -20, Precise: true, Phase: ui.ScrollMoved})
+	}
+	if w := markerWidth(); w < 12 || w > 15 {
+		t.Fatalf("touchpad zoom width %d", w)
+	}
+	tt.SendScroll(anchor, ui.ScrollEvent{DY: 500, Precise: true, Momentum: true})
+	if markerWidth() <= 10 {
+		t.Fatal("momentum changed zoom")
+	}
+	tt.Pinch(anchor, 4)
+	if w := markerWidth(); w < 27 || w > 31 {
+		t.Fatalf("pinch did not respect zoom limit: %d", w)
+	}
+	tt.Pinch(anchor, .25)
+	unobstructed()
+	tt.Key(ui.Cmd, ui.KeyEqual)
+	if r, _, _, _ := tt.Image().At(5, 300).RGBA(); r >= 170*257 {
+		t.Fatal("keyboard did not zoom in")
 	}
 	tt.Drag(ui.Point{X: 300, Y: 300}, ui.Point{X: 800, Y: 300})
 	if r, _, _, _ := tt.Image().At(5, 300).RGBA(); r < 170*257 {
 		t.Fatal("drag did not reveal left edge")
 	}
-	click(t, tt, "适应窗口")
-	if !edges() {
-		t.Fatal("reset failed")
-	}
+	tt.Key(ui.Cmd, ui.Key0)
+	unobstructed()
+	tt.Key(ui.Cmd, ui.KeyEqual)
+	tt.Key(ui.Cmd, ui.KeyMinus)
+	unobstructed()
 	tt.Key(0, ui.KeyEscape)
 	check(false)
 	tt.Resize(800, 560)
@@ -154,7 +203,7 @@ func TestScreenFullscreen(t *testing.T) {
 	check(false)
 	tt.Key(0, ui.KeyF11)
 	check(true)
-	click(t, tt, "退出全屏")
+	tt.Key(0, ui.KeyF11)
 	check(false)
 	tt.Key(0, ui.KeyF11)
 	win.SetFullScreen(false)

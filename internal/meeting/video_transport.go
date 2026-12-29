@@ -18,9 +18,10 @@ import (
 // pad short tails to prevent them racing past the frame's first slice.
 // Voice and ICE continue using independent low-latency datagrams.
 const (
-	videoPT      = 102
-	videoMTU     = 1240
-	bundleHeader = "\xf9GV1"
+	reliableMinimum = 810
+	videoPT         = 102
+	videoMTU        = 1240
+	bundleHeader    = "\xf9GV1"
 )
 
 type bundler struct {
@@ -48,9 +49,8 @@ func (b *bundler) add(packet []byte, flush bool, send func([]byte)) {
 }
 
 func (b *bundler) flush(send func([]byte)) {
-	const minimum = 810
-	if len(b.buf) < minimum {
-		b.buf = b.buf[:minimum]
+	if len(b.buf) < reliableMinimum {
+		b.buf = b.buf[:reliableMinimum]
 	}
 	send(b.buf)
 	b.buf = nil
@@ -58,6 +58,10 @@ func (b *bundler) flush(send func([]byte)) {
 
 // Skip only byte-identical repeats. SRTP still authenticates each new packet.
 func (l *roomLink) writeIncoming(packet []byte) {
+	// Keep one complete repair burst plus control packets in reserve.
+	if len(packet) >= 12 && packet[0]>>6 == 2 && packet[1]&127 == videoPT && l.incoming.Count() >= 128 {
+		return
+	}
 	audio := audioRTP(packet)
 	if audio && bytes.Equal(l.lastAudio, packet) {
 		return
@@ -93,15 +97,23 @@ type videoMessage struct {
 }
 
 type videoQueue struct {
-	pending chan videoMessage
-	space   chan struct{}
-	pace    *rate.Limiter
+	pending        chan videoMessage
+	space          chan struct{}
+	pace           *rate.Limiter
+	protectedUntil atomic.Int64
+}
+
+// Briefly reduce video traffic while speech is missing. Keep the same
+// encoder and screen permission; queued pixels are replaced upstream.
+func (q *videoQueue) protect(now time.Time) {
+	q.protectedUntil.Store(now.Add(1500 * time.Millisecond).UnixMilli())
 }
 
 func (q *videoQueue) start(ctx context.Context, send func(message) error, fail func()) {
 	q.pending = make(chan videoMessage, 36)
 	q.space = make(chan struct{}, 1)
 	q.pace = rate.NewLimiter(260, 18)
+	reduced := rate.NewLimiter(95, 5)
 	go func() {
 		for {
 			select {
@@ -113,6 +125,9 @@ func (q *videoQueue) start(ctx context.Context, send func(message) error, fail f
 				default:
 				}
 				if q.pace.Wait(ctx) != nil {
+					return
+				}
+				if time.Now().UnixMilli() < q.protectedUntil.Load() && reduced.Wait(ctx) != nil {
 					return
 				}
 				if m.peer.Err() != nil {
@@ -150,10 +165,10 @@ func (m queuedMedia) current(r *room) bool {
 	if m.micEpoch != 0 && m.micEpoch != r.micEpoch.Load() {
 		return false
 	}
-	return m.soundGeneration == 0 || (r.soundSharing && m.soundGeneration == r.soundGeneration.Load())
+	return m.soundGeneration == 0 || m.soundGeneration == r.soundGeneration.Load()
 }
 
-func (r *room) packetWriter(ctx context.Context, id string, soundID *atomic.Uint32, unreliable bool) func([]byte) {
+func (r *room) packetWriter(ctx context.Context, id string, soundID *atomic.Uint32, unreliable bool, path *voicePath) func([]byte) {
 	var pack bundler
 	var sound soundBundle
 	var repair speechRepair
@@ -168,6 +183,7 @@ func (r *room) packetWriter(ctx context.Context, id string, soundID *atomic.Uint
 			})
 			return
 		}
+		owned := false
 		var generation uint32
 		var epoch uint64
 		if audioRTP(packet) {
@@ -179,13 +195,19 @@ func (r *room) packetWriter(ctx context.Context, id string, soundID *atomic.Uint
 				}
 			} else {
 				epoch = r.micEpoch.Load()
-				if unreliable {
+				if path != nil && path.enabled.Load() {
+					packet = path.tx.encode(packet, epoch, time.Now(), unreliable)
+					owned = true
+				} else if unreliable {
 					packet = repair.wrap(packet, epoch, time.Now())
 				}
 			}
 		}
+		if !owned {
+			packet = append([]byte(nil), packet...)
+		}
 		select {
-		case r.media <- queuedMedia{message: message{Type: "media", To: id, Packet: append([]byte(nil), packet...)}, soundGeneration: generation, micEpoch: epoch}:
+		case r.media <- queuedMedia{message: message{Type: "media", To: id, Packet: packet}, soundGeneration: generation, micEpoch: epoch}:
 		default:
 		}
 	}

@@ -18,6 +18,7 @@ var voiceCodec = webrtc.RTPCodecCapability{
 }
 
 type signal struct {
+	VoiceRepair bool                       `json:"voiceRepair,omitempty"`
 	Video       *videoStatus               `json:"video,omitempty"`
 	Description *webrtc.SessionDescription `json:"description,omitempty"`
 	Candidate   *webrtc.ICECandidateInit   `json:"candidate,omitempty"`
@@ -25,6 +26,7 @@ type signal struct {
 
 type peer struct {
 	Member
+	voice        voicePath
 	ctx          context.Context
 	video        [2]atomic.Pointer[Picture]
 	computer     atomic.Pointer[speaker]
@@ -63,7 +65,8 @@ func (r *room) add(m Member, offerer bool) error {
 	}
 	ctx, cancel := context.WithCancel(r.ctx)
 	var soundID atomic.Uint32
-	link := newRoomLink(offerer, r.packetWriter(ctx, m.ID, &soundID, !r.me.TCP || !m.TCP))
+	p := &peer{ctx: ctx, Member: m, cancel: cancel, offerer: offerer, joined: time.Now(), play: r.session.play, ordered: r.me.TCP || m.TCP}
+	link := newRoomLink(offerer, r.packetWriter(ctx, m.ID, &soundID, !r.me.TCP || !m.TCP, &p.voice))
 	var settings webrtc.SettingEngine
 	settings.SetICEUDPMux(link)
 	settings.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})
@@ -80,8 +83,7 @@ func (r *room) add(m Member, offerer bool) error {
 		link.Close()
 		return err
 	}
-	ordered := r.me.TCP || m.TCP
-	p := &peer{ctx: ctx, ordered: ordered, play: r.session.play, Member: m, pc: pc, link: link, cancel: cancel, offerer: offerer, joined: time.Now()}
+	p.pc, p.link = pc, link
 	r.peers[m.ID] = p
 	r.rebalance()
 	pc.OnICECandidate(func(c *webrtc.ICECandidate) {
@@ -110,7 +112,7 @@ func (r *room) add(m Member, offerer bool) error {
 		if t.ID() == "computer" {
 			// Drain the reusable track even when no sharing session is active.
 			for {
-				packet, _, err := t.ReadRTP()
+				packet, err := readAudioRTP(ctx, t)
 				if err != nil {
 					return
 				}
@@ -119,13 +121,13 @@ func (r *room) add(m Member, offerer bool) error {
 				}
 			}
 		}
-		s := newSpeaker(ctx, &p.meter, ordered)
+		s := newSpeaker(ctx, &p.meter, p.ordered)
 		s.lastDecoded = &p.lastDecoded
 		go s.receive(t)
 		r.session.play(ctx, s)
 	})
 	for _, track := range []webrtc.TrackLocal{r.track, r.sound, r.video[camera].track, r.video[screen].track} {
-		sender, err := pc.AddTrack(track)
+		sender, err := pc.AddTrack(peerTrack(track))
 		if err != nil {
 			return err
 		}
@@ -162,7 +164,7 @@ func (r *room) describe(p *peer, desc webrtc.SessionDescription) error {
 	if err := p.pc.SetLocalDescription(desc); err != nil {
 		return err
 	}
-	return r.send(toPeer(p.ID, signal{Description: &desc, Video: r.videoStatus()}))
+	return r.send(toPeer(p.ID, signal{Description: &desc, Video: r.videoStatus(), VoiceRepair: true}))
 }
 
 func (r *room) negotiate(p *peer, data json.RawMessage) error {
@@ -190,6 +192,7 @@ func (r *room) negotiate(p *peer, data json.RawMessage) error {
 	if (p.offerer && d.Type != webrtc.SDPTypeAnswer) || (!p.offerer && d.Type != webrtc.SDPTypeOffer) {
 		return errors.New("意外的会话描述")
 	}
+	p.voice.enabled.Store(s.VoiceRepair)
 	if err := pc.SetRemoteDescription(*d); err != nil {
 		return err
 	}

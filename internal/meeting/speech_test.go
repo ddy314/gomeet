@@ -27,7 +27,7 @@ func TestSpeechRepair(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		r := &room{media: make(chan queuedMedia, 1)}
 		r.micEpoch.Store(1)
-		write := r.packetWriter(t.Context(), "B", new(atomic.Uint32), true)
+		write := r.packetWriter(t.Context(), "B", new(atomic.Uint32), true, nil)
 		link := newRoomLink(true, nil)
 		defer link.Close()
 		s := newSpeaker(t.Context(), &meter{}, false)
@@ -74,7 +74,7 @@ func TestSpeechRepair(t *testing.T) {
 func TestSpeechBoundaries(t *testing.T) {
 	r := &room{media: make(chan queuedMedia, 1)}
 	r.micEpoch.Store(1)
-	write := r.packetWriter(t.Context(), "B", new(atomic.Uint32), true)
+	write := r.packetWriter(t.Context(), "B", new(atomic.Uint32), true, nil)
 	write(sampleSpeech(0))
 	old := <-r.media
 	r.micEpoch.Add(1)
@@ -96,7 +96,7 @@ func TestVideoBackpressure(t *testing.T) {
 	blocked := make(chan struct{})
 	r := &room{media: make(chan queuedMedia, 1)}
 	r.vq.start(ctx, func(message) error { close(blocked); <-ctx.Done(); return nil }, func() { t.Error("closed") })
-	write := r.packetWriter(ctx, "B", new(atomic.Uint32), true)
+	write := r.packetWriter(ctx, "B", new(atomic.Uint32), true, nil)
 	frame := sampleSpeech(0)
 	frame[1] = 128 | videoPT
 	write(frame)

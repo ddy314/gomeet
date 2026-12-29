@@ -45,6 +45,9 @@ func (r *room) stopSound() {
 		r.stopLoop = nil
 		r.soundMu.Unlock()
 	}
+	if r.soundSharing {
+		r.soundGeneration.Add(1)
+	}
 	r.soundSharing = false
 }
 
