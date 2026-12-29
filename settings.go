@@ -24,7 +24,6 @@ func (a *app) settingsPanel(initial string, panel ui.Element) {
 	msg := ui.NewSignal("")
 	p := a.preferences()
 	server := ui.NewSignal(p.Server)
-	relay := ui.NewSignal(p.PreferRelay)
 	out, in := ui.NewSignal(p.Speaker), ui.NewSignal(p.Microphone)
 	muted := ui.NewSignal(!p.General.StartUnmuted)
 	timer := ui.NewSignal(!p.General.HideTimer)
@@ -37,7 +36,6 @@ func (a *app) settingsPanel(initial string, panel ui.Element) {
 			return
 		}
 		p.Server = addr
-		p.PreferRelay = relay.Peek()
 		p.Speaker, p.Microphone = out.Peek(), in.Peek()
 		p.General = generalOptions{StartUnmuted: !muted.Peek(), HideTimer: !timer.Peek(), ConfirmLeave: confirm.Peek()}
 		if err := a.save(p); err != nil {
@@ -49,10 +47,6 @@ func (a *app) settingsPanel(initial string, panel ui.Element) {
 		}
 		a.general.Set(p.General)
 		a.server.Set(p.Server)
-		if a.preferRelay != p.PreferRelay && a.session != nil {
-			a.session.SetPreferRelay(p.PreferRelay)
-		}
-		a.preferRelay = p.PreferRelay
 		next := a.audio.Peek()
 		next.Speaker, next.Microphone = p.Speaker, p.Microphone
 		a.applyAudio(next)
@@ -88,14 +82,16 @@ func (a *app) settingsPanel(initial string, panel ui.Element) {
 				settingsTitle("网络设置")
 				ui.Text("信令服务器").Style(s.FontWeight(s.Semibold))
 				field(server, "信令地址", "https://…workers.dev", world, save)
-				ui.Text("填写 Worker 地址可跨网开会，留空使用局域网。下次入会生效。").Style(s.FontSize(14), s.TextColor(light), s.LineHeight(1.55))
+				ui.Text("填写 Cloudflare Worker 地址即可跨网络开会。留空时仅在局域网内创建会议。收到完整邀请后，可以直接粘贴加入。").Style(s.FontSize(14), s.TextColor(light), s.LineHeight(1.55))
 				ui.Row().Style(s.Gap(10)).Children(func() {
 					ui.Button("使用局域网").Style(subtle, s.FontSize(14), s.Height(38)).OnClick(func() { server.Set(""); msg.Set("") })
 					if defaultServer != "" {
 						ui.Button("恢复默认").Style(ghost, s.FontSize(14), s.Height(38)).OnClick(func() { server.Set(defaultServer); msg.Set("") })
 					}
 				})
-				preference("优先使用中继", "默认直连失败后自动中继。开启后立即切换，关闭后下次入会生效。", relay)
+				if a.inCall.Peek() {
+					ui.Text("网络设置在下次入会时生效。").Style(s.FontSize(13), s.TextColor(light))
+				}
 			}
 		})
 		ui.Spacer()

@@ -22,7 +22,6 @@ var validCode = regexp.MustCompile("^[A-Z2-7]{12}$")
 type Config struct {
 	Name, Server, Input string
 	Create, MicOn       bool
-	PreferRelay         bool
 	Audio               Audio
 }
 

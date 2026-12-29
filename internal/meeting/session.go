@@ -16,11 +16,8 @@ import (
 )
 
 const (
-	Connected   = "已连接"
-	Failed      = "连接失败"
-	Relayed     = "中继已连接"
-	RelayFailed = "中继失败"
-	NeedsUpdate = "对方需更新"
+	Connected = "已连接"
+	Failed    = "直连失败"
 )
 
 type Participant struct {
@@ -59,37 +56,28 @@ func (s *Session) enqueue(fn func(*room) error) {
 
 func (s *Session) ToggleMic() { s.enqueue((*room).toggleMic) }
 
-func (s *Session) SetPreferRelay(on bool) {
-	s.enqueue(func(r *room) error {
-		r.preferRelay = on
-		return nil
-	})
-}
-
 func (s *Session) SetAudio(opts Audio) {
 	s.enqueue(func(r *room) error { return r.changeAudio(opts) })
 }
 
 type room struct {
-	audio       Audio
-	mixer       mixer
-	ctx         context.Context
-	session     *Session
-	notify      func(State)
-	invite      Invite
-	hosting     bool
-	conn        *websocket.Conn
-	api         *webrtc.API
-	rtc         webrtc.Configuration
-	track       *webrtc.TrackLocalStaticSample
-	outgoing    chan message
-	media       chan message
-	preferRelay bool
-	me          Member
-	mic         *microphone
-	warning     string
-	peers       map[string]*peer
-	last        State
+	audio    Audio
+	mixer    mixer
+	ctx      context.Context
+	session  *Session
+	notify   func(State)
+	invite   Invite
+	hosting  bool
+	conn     *websocket.Conn
+	api      *webrtc.API
+	rtc      webrtc.Configuration
+	track    *webrtc.TrackLocalStaticSample
+	outgoing chan message
+	me       Member
+	mic      *microphone
+	warning  string
+	peers    map[string]*peer
+	last     State
 }
 
 func (s *Session) Run(parent context.Context, c Config, notify func(State)) error {
@@ -114,7 +102,7 @@ func (s *Session) Run(parent context.Context, c Config, notify func(State)) erro
 		return err
 	}
 	defer conn.CloseNow()
-	api, err := newAPI(invite.Local(), nil)
+	api, err := newAPI(invite.Local())
 	if err != nil {
 		return err
 	}
@@ -124,7 +112,7 @@ func (s *Session) Run(parent context.Context, c Config, notify func(State)) erro
 	}
 	r := &room{
 		ctx: ctx, session: s, audio: c.Audio, notify: notify, invite: invite, hosting: hosting, conn: conn, api: api, track: track,
-		outgoing: make(chan message, 128), media: make(chan message, 16), preferRelay: c.PreferRelay, me: welcome.Member, peers: make(map[string]*peer),
+		outgoing: make(chan message, 128), me: welcome.Member, peers: make(map[string]*peer),
 	}
 	if s.play == nil {
 		r.mixer.wake = make(chan struct{}, 1)
@@ -230,11 +218,10 @@ func (r *room) handle(msg message) error {
 			p.Muted = msg.Muted
 		}
 	case "signal":
-		if p := r.peers[msg.From]; p != nil {
+		if p := r.peers[msg.From]; p != nil && !p.failed {
 			if err := r.negotiate(p, msg.Data); err != nil {
-				current := r.peers[msg.From]
-				current.failed = true
-				current.close()
+				p.failed = true
+				p.close()
 			}
 		}
 	}
@@ -287,15 +274,7 @@ func (r *room) loop() error {
 		select {
 		case <-r.ctx.Done():
 			return nil
-		case now := <-ticker.C:
-			err = r.checkConnections(now)
-		case msg := <-r.media:
-			if p := r.peers[msg.To]; p != nil && p.link != nil {
-				if r.send(msg) != nil {
-					return errors.New("中继连接已断开，请重新加入")
-				}
-			}
-			continue
+		case <-ticker.C:
 		case <-stopped:
 			err = r.toggleMic()
 			r.warning = "麦克风已断开，请检查后重新打开"
@@ -309,11 +288,6 @@ func (r *room) loop() error {
 				return errors.New("会议已结束或信令连接中断，请重新加入")
 			}
 			err = r.handle(msg)
-			// Signal frames may carry 50 packets per second per peer. The
-			// regular ticker publishes transport state and speaking changes.
-			if msg.Type == "signal" && err == nil {
-				continue
-			}
 		}
 		if err != nil {
 			return errors.New("会议连接异常，请重新加入")
