@@ -34,10 +34,11 @@ type gpuRequest struct {
 }
 
 type gpuWorker struct {
-	input  chan gpuRequest
-	output chan [2][128]float32
-	stop   chan struct{}
-	timer  *time.Timer
+	input     chan gpuRequest
+	output    chan [2][128]float32
+	stop      chan struct{}
+	timer     *time.Timer
+	completed uint64 // Accepted frame pairs, owned by the capture goroutine.
 }
 
 var gpuSlot = make(chan struct{}, 1)
@@ -85,6 +86,16 @@ func startGPU() *gpuWorker {
 	return g
 }
 
+// SetGPU changes the inference backend between frames. Both backends
+// share the same overlap, spectral history and gain smoothing state.
+func (s *Stream) SetGPU(enabled bool) {
+	if enabled && s.gpu == nil {
+		s.gpu = startGPU()
+	} else if !enabled {
+		s.Close()
+	}
+}
+
 func (s *Stream) Close() {
 	if g := s.gpu; g != nil {
 		close(g.stop)
@@ -106,6 +117,7 @@ func (s *Stream) infer(x *[2][640]float32) [2][128]float32 {
 			case result, ok := <-g.output:
 				g.timer.Stop()
 				if ok && validMask(&result[0]) && validMask(&result[1]) {
+					g.completed++
 					return result
 				}
 			case <-g.timer.C:

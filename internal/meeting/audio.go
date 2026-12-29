@@ -130,11 +130,13 @@ func (m *microphone) processInput(pcm *[frameSize]float32) {
 		}
 		if opts.disabled {
 			m.closeStream()
-		} else if m.stream != nil && opts.gpu == (previous != nil && previous.gpu) {
-			m.stream.SetProfile(opts.profile)
-		} else {
-			m.closeStream()
+		} else if m.stream == nil {
 			m.stream = voice.New(opts.profile, opts.gpu)
+		} else {
+			m.stream.SetProfile(opts.profile)
+			if opts.gpu != (previous != nil && previous.gpu) {
+				m.stream.SetGPU(opts.gpu)
+			}
 		}
 	}
 	if m.stream != nil {

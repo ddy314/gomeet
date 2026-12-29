@@ -34,33 +34,40 @@ func enrollVoice(ctx context.Context, deviceID string, finish <-chan struct{}, p
 		return nil, errors.New("无法打开麦克风，请检查权限和输入设备")
 	}
 	defer rec.Close()
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	capture, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
+	// The device may stop sending samples after enough speech was
+	// recorded. Manual completion must wake even a blocked read.
+	go func() {
+		select {
+		case <-finish:
+			cancel()
+		case <-capture.Done():
+		}
+	}()
 	var enrollment voice.Enrollment
 	var frame [frameSize]float32
 	const fps = int(time.Second / frameTime)
 	valid := 0
 	complete := func() (*voice.Profile, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if valid < EnrollMinimum*fps {
 			return nil, errors.New("有效语音不足 8 秒，请在安静处重新录制")
 		}
 		return enrollment.Profile()
 	}
 	for i := 1; i <= 180*fps; i++ {
-		if ctx.Err() != nil {
+		if capture.Err() != nil {
 			break
 		}
-		select {
-		case <-finish:
-			return complete()
-		default:
-		}
 		for pos := 0; pos < frameSize; {
-			n, err := rec.ReadFloat32(ctx, frame[pos:])
-			if ctx.Err() == context.DeadlineExceeded {
+			n, err := rec.ReadFloat32(capture, frame[pos:])
+			if capture.Err() != nil {
 				return complete()
 			}
-			if err != nil || n <= 0 || ctx.Err() != nil {
+			if err != nil || n <= 0 {
 				return nil, errors.New("麦克风录制中断，请检查输入设备")
 			}
 			pos += n
@@ -75,9 +82,6 @@ func enrollVoice(ctx context.Context, deviceID string, finish <-chan struct{}, p
 		if valid >= EnrollTarget*fps {
 			break
 		}
-	}
-	if ctx.Err() == context.Canceled {
-		return nil, ctx.Err()
 	}
 	return complete()
 }

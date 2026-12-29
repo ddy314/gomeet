@@ -21,12 +21,27 @@ type Profile struct {
 // prevent the app from loading the user's other settings.
 func (p *Profile) UnmarshalJSON(data []byte) error {
 	var v struct {
-		Version   int         `json:"version"`
-		Shape     []float32   `json:"shape"`
-		Templates [][]float32 `json:"templates"`
+		Version   int          `json:"version"`
+		Shape     []*float32   `json:"shape"`
+		Templates [][]*float32 `json:"templates"`
 	}
 	*p = Profile{}
 	if err := json.Unmarshal(data, &v); err != nil || len(v.Shape) != len(p.Shape) {
+		return nil
+	}
+	copyShape := func(dest *[64]float32, src []*float32) bool {
+		if len(src) != len(dest) {
+			return false
+		}
+		for i, x := range src {
+			if x == nil {
+				return false
+			}
+			dest[i] = *x
+		}
+		return true
+	}
+	if !copyShape(&p.Shape, v.Shape) {
 		return nil
 	}
 	if v.Version == 2 {
@@ -34,14 +49,12 @@ func (p *Profile) UnmarshalJSON(data []byte) error {
 			return nil
 		}
 		for i, row := range v.Templates {
-			if len(row) != len(p.Shape) {
+			if !copyShape(&p.Templates[i], row) {
 				return nil
 			}
-			copy(p.Templates[i][:], row)
 		}
 	}
 	p.Version = v.Version
-	copy(p.Shape[:], v.Shape)
 	return nil
 }
 

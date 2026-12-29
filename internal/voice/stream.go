@@ -23,9 +23,7 @@ func New(profile *Profile, gpu bool) *Stream {
 	if !s.SetProfile(profile) {
 		return nil
 	}
-	if gpu {
-		s.gpu = startGPU()
-	}
+	s.SetGPU(gpu)
 	return s
 }
 

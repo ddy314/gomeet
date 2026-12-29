@@ -168,7 +168,9 @@ func measureStream(t *testing.T, p *Profile) {
 	if gpu.gpu == nil {
 		t.Fatal("no worker")
 	}
-	var a, b []time.Duration
+	worker := gpu.gpu
+	var a, b, confirmed []time.Duration
+	var warmup int
 	rng := rand.New(rand.NewPCG(1, 573))
 	var maxErr float64
 	tick := time.NewTicker(20 * time.Millisecond)
@@ -180,15 +182,16 @@ func measureStream(t *testing.T, p *Profile) {
 			x[i] += .025 * float32(rng.NormFloat64())
 		}
 		y := x
+		completed := worker.completed
 		start := time.Now()
 		cpu.Apply(&x)
 		mid := time.Now()
 		gpu.Apply(&y)
 		end := time.Now()
-		if gpu.gpu == nil {
-			t.Fatalf("worker failed or timed out after %d frames", len(b))
-		}
-		if gpu.gpu.timer == nil {
+		if worker.completed > completed {
+			confirmed = append(confirmed, end.Sub(mid))
+		} else if completed == 0 && gpu.gpu != nil {
+			warmup++
 			continue
 		}
 		a = append(a, mid.Sub(start))
@@ -197,12 +200,17 @@ func measureStream(t *testing.T, p *Profile) {
 			maxErr = max(maxErr, math.Abs(float64(v-y[i])))
 		}
 	}
-	if maxErr > 1e-5 || len(b) != 150 {
-		t.Fatal("CPU/GPU mismatch or no OpenCL device", maxErr, len(b))
-	}
-	for label, times := range map[string][]time.Duration{"cpu": a, "opencl": b} {
+	t.Logf("OpenCL %d frames, CPU fallback %d frames, excluded warmup %d frames", len(confirmed), len(b)-len(confirmed), warmup)
+	for label, times := range map[string][]time.Duration{"cpu": a, "gpu-enabled": b, "opencl-only": confirmed} {
+		if len(times) == 0 {
+			continue
+		}
 		slices.Sort(times)
-		t.Logf("%s end to end 20 ms frame, median %v p95 %v max %v; max PCM difference %.2g", label, times[74], times[142], times[149], maxErr)
+		n := len(times)
+		t.Logf("%s end to end 20 ms frame, median %v p95 %v max %v; max PCM difference %.2g", label, times[(n-1)/2], times[(95*n-1)/100], times[n-1], maxErr)
+	}
+	if maxErr > 1e-5 || len(confirmed) != 150 {
+		t.Fatal("CPU/GPU mismatch, device unavailable or missed deadline", maxErr, len(confirmed))
 	}
 }
 
@@ -274,6 +282,12 @@ func TestEnrollmentTemplates(t *testing.T) {
 	if err := json.Unmarshal(short, &got); err != nil || got.Valid() {
 		t.Fatal("accepted incomplete template bank")
 	}
+	var partial [64]*float32
+	partial[0] = &p.Shape[0]
+	malformed, _ := json.Marshal(map[string]any{"version": 1, "shape": partial})
+	if err := json.Unmarshal(malformed, &got); err != nil || got.Valid() {
+		t.Fatal("accepted null coefficient")
+	}
 	legacy, _ := json.Marshal(map[string]any{"version": 1, "shape": p.Shape})
 	if err := json.Unmarshal(legacy, &got); err != nil || !got.Valid() {
 		t.Fatal("legacy enrollment lost")
@@ -288,5 +302,22 @@ func TestEnrollmentTemplates(t *testing.T) {
 	s.Apply(&f)
 	if f == [2 * hop]float32{} || s.hops != 4 {
 		t.Fatal("profile switch discarded overlap")
+	}
+}
+
+func TestGPUFrameAccounting(t *testing.T) {
+	// Receive one valid pair, then leave the worker unavailable. A timer
+	// from the first dispatch cannot prove that the next frame used it.
+	g := &gpuWorker{input: make(chan gpuRequest, 1), output: make(chan [2][128]float32, 1), stop: make(chan struct{})}
+	s := Stream{gpu: g}
+	defer s.Close()
+	var x [2][640]float32
+	g.output <- [2][128]float32{}
+	s.infer(&x)
+	if g.completed != 1 {
+		t.Fatal("did not count successful OpenCL result")
+	}
+	if got := s.infer(&x); got != new(Stream).infer(&x) || g.completed != 1 {
+		t.Fatal("counted CPU fallback as GPU")
 	}
 }

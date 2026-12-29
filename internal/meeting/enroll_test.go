@@ -122,3 +122,71 @@ func TestVoiceSwitchWhileUnmuted(t *testing.T) {
 		t.Fatal("leaked audio from old stream")
 	}
 }
+
+func TestEnrollmentBlockedRead(t *testing.T) {
+	for _, mode := range []string{"finish", "cancel", "deadline"} {
+		t.Run(mode, func(t *testing.T) {
+			src := &voiceSource{step: make(chan struct{}, 1), closed: make(chan struct{})}
+			src.step <- struct{}{}
+			backend := audiocapture.NewFakeBackend(nil, func(audiocapture.StreamRequest) (audiocapture.Stream, error) {
+				return src, nil
+			})
+			deadline := 3 * time.Second
+			if mode == "deadline" {
+				deadline = time.Second
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), deadline)
+			defer cancel()
+			finish := make(chan struct{})
+			stalled := false
+			p, err := enrollVoice(ctx, "chosen", finish, func(update EnrollProgress) {
+				if update.Seconds < EnrollMinimum {
+					src.step <- struct{}{}
+					return
+				}
+				// Stop feeding the device. Signal only once ReadFloat32 has
+				// had a chance to wait for the next sample.
+				stalled = true
+				switch mode {
+				case "finish":
+					time.AfterFunc(20*time.Millisecond, func() { close(finish) })
+				case "cancel":
+					time.AfterFunc(20*time.Millisecond, cancel)
+				}
+			}, backend)
+			if !stalled {
+				t.Fatal("did not reach eight seconds of speech")
+			}
+			if mode == "finish" {
+				if err != nil || !p.Valid() || ctx.Err() != nil {
+					t.Fatalf("blocked manual completion: %v", err)
+				}
+			} else if p != nil || err != ctx.Err() || err == nil {
+				t.Fatalf("parent cancellation returned profile=%v, error=%v", p != nil, err)
+			}
+			select {
+			case <-src.closed:
+			default:
+				t.Fatal("capture still open")
+			}
+		})
+	}
+}
+
+func TestBackendSwitchPreservesWindow(t *testing.T) {
+	// A GPU request with an unavailable device uses the CPU. Switching
+	// back to explicit CPU must preserve the last 10 ms even in this case.
+	m := microphone{input: new(gain), active: &voiceOptions{gpu: true}, stream: voice.New(nil, false)}
+	defer m.closeStream()
+	m.desired.Store(m.active)
+	var x [frameSize]float32
+	x[900] = .5
+	m.processInput(&x)
+	before := m.stream
+	m.configure(Audio{})
+	clear(x[:])
+	m.processInput(&x)
+	if m.stream != before || x[900+voice.Delay-frameSize] < .1 {
+		t.Fatal("switch discarded a pending sample or reset the denoiser")
+	}
+}
