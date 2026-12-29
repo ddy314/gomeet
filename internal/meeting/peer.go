@@ -6,6 +6,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/ddy314/gomeet/internal/relay"
 	"github.com/pion/ice/v4"
 	"github.com/pion/webrtc/v4"
 )
@@ -23,7 +24,7 @@ type signal struct {
 type peer struct {
 	Member
 	pc      *webrtc.PeerConnection
-	link    *tailLink
+	link    *roomLink
 	cancel  context.CancelFunc
 	meter   meter
 	pending []webrtc.ICECandidateInit
@@ -44,33 +45,30 @@ func newAPI(settings webrtc.SettingEngine) (*webrtc.API, error) {
 // A newcomer offers to each existing member. Existing members only answer,
 // so no two peers race to create an offer for the same connection.
 func (r *room) add(m Member, offerer bool) error {
-	if m.ID == "" || m.ID == r.me.ID || r.peers[m.ID] != nil || len(r.peers) >= MaxMembers-1 || !validName(m.Name) {
+	if m.ID == "" || m.ID == r.me.ID || r.peers[m.ID] != nil || len(r.peers) >= MaxMembers-1 || !relay.ValidName(m.Name) {
 		return errors.New("会议成员信息无效")
 	}
-	api := r.api
-	var link *tailLink
-	if r.invite.Tailnet() {
-		link = newTailLink(offerer, func(packet []byte) {
-			// Never let a congested tunnel block the microphone or the other peers.
-			select {
-			case r.media <- message{Type: "tail-media", To: m.ID, Packet: append([]byte(nil), packet...)}:
-			default:
-			}
-		})
-		var settings webrtc.SettingEngine
-		settings.SetICEUDPMux(link)
-		settings.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})
-		settings.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
-		var err error
-		api, err = newAPI(settings)
-		if err != nil {
-			return err
+	link := newRoomLink(offerer, func(packet []byte) {
+		select {
+		case r.media <- message{Type: "media", To: m.ID, Packet: append([]byte(nil), packet...)}:
+		default:
 		}
-	}
-	pc, err := api.NewPeerConnection(r.rtc)
+	})
+	var settings webrtc.SettingEngine
+	settings.SetICEUDPMux(link)
+	settings.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})
+	settings.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
+	api, err := newAPI(settings)
 	if err != nil {
+		link.Close()
 		return err
 	}
+	pc, err := api.NewPeerConnection(webrtc.Configuration{})
+	if err != nil {
+		link.Close()
+		return err
+	}
+	ordered := r.me.TCP || m.TCP
 	ctx, cancel := context.WithCancel(r.ctx)
 	p := &peer{Member: m, pc: pc, link: link, cancel: cancel, offerer: offerer, joined: time.Now()}
 	r.peers[m.ID] = p
@@ -88,7 +86,7 @@ func (r *room) add(m Member, offerer bool) error {
 		if t.Codec().MimeType != webrtc.MimeTypeOpus {
 			return
 		}
-		s := newSpeaker(ctx, &p.meter, p.link != nil)
+		s := newSpeaker(ctx, &p.meter, ordered)
 		go s.receive(t)
 		r.session.play(ctx, s)
 	})

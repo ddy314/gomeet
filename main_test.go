@@ -5,11 +5,12 @@ import (
 	"image/png"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
 	"github.com/ddy314/gomeet/internal/meeting"
+	"github.com/ddy314/gomeet/internal/relay"
+	"github.com/ddy314/gomeet/internal/relaytest"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -39,6 +40,7 @@ func click(t *testing.T, tt *ui.Tester, label string) {
 
 func TestDesktop(t *testing.T) {
 	app := newApp(preferences{Name: "小夏"}, "")
+	app.endpoint = relaytest.Start(t)
 	tt := ui.NewTester(app.view, 1056, 664)
 	tt.Advance(time.Second)
 	shot(t, tt, "home")
@@ -47,13 +49,13 @@ func TestDesktop(t *testing.T) {
 		t.Fatal(tt.Texts())
 	}
 	click(t, tt, "入会麦克风")
-	click(t, tt, "网络模式")
+	click(t, tt, "设置")
 	shot(t, tt, "settings")
 	click(t, tt, "取消")
 	tt.Resize(800, 560)
 	shot(t, tt, "compact")
 	click(t, tt, "加入会议")
-	if !tt.HasText("完整邀请") {
+	if !tt.HasText("请输入 9 位数字会议号") {
 		t.Fatal(tt.Texts())
 	}
 	tt.Resize(1056, 664)
@@ -69,22 +71,23 @@ func TestDesktop(t *testing.T) {
 	}
 	tt.Advance(time.Second)
 	shot(t, tt, "waiting")
-	click(t, tt, "复制邀请")
+	click(t, tt, "复制会议号")
 	if !tt.HasText("已复制") {
 		t.Fatal("missing copy feedback", tt.Texts())
 	}
 	tt.Advance(2 * time.Second)
-	if tt.HasText("已复制") || !tt.HasText("复制邀请") {
+	if tt.HasText("已复制") || !tt.HasText("复制会议号") {
 		t.Fatal("copy label did not reset", tt.Texts())
 	}
 	invitation := tt.Clipboard()
-	if !strings.Contains(invitation, "/v1/rooms/") {
+	if !relay.ValidCode(invitation) || invitation != app.state.Peek().Invite.Code {
 		t.Fatal("no invitation on clipboard", invitation)
 	}
 	friend := newApp(preferences{Name: "林溪"}, "")
+	friend.endpoint = app.endpoint
 	other := ui.NewTester(friend.view, 1056, 664)
 	defer friend.stop()
-	click(t, other, "会议邀请")
+	click(t, other, "会议号")
 	other.Type(invitation)
 	click(t, other, "加入会议")
 	deadline = time.Now().Add(6 * time.Second)
@@ -107,7 +110,7 @@ func TestDesktop(t *testing.T) {
 	shot(t, tt, "call-devices")
 	click(t, tt, "音频设置")
 	waitText(t, tt, "系统默认（内置麦克风）")
-	if !tt.HasText("常规") || !tt.HasText("网络") {
+	if !tt.HasText("常规") || tt.HasText("网络") || tt.HasText("Tailscale") {
 		t.Fatal(tt.Texts())
 	}
 	shot(t, tt, "room-settings")
@@ -129,11 +132,6 @@ func TestDesktop(t *testing.T) {
 	if !tt.HasText("打开麦克风") {
 		t.Fatal(tt.Texts())
 	}
-	click(t, tt, "结束会议")
-	if !tt.HasText("确认结束") {
-		t.Fatal(tt.Texts())
-	}
-	click(t, tt, "取消")
 	click(t, other, "设置")
 	click(t, other, "离开会议前确认")
 	click(t, other, "保存")
@@ -152,7 +150,7 @@ func TestDesktop(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 		tt.Frame()
 	}
-	click(t, tt, "结束会议")
+	click(t, tt, "离开会议")
 	if !tt.HasText("新建会议") {
 		t.Fatal(tt.Texts())
 	}
@@ -274,41 +272,25 @@ func TestSettingsNavigation(t *testing.T) {
 	waitText(t, tt, "系统默认（内置麦克风）")
 	click(t, tt, "麦克风")
 	click(t, tt, "USB 麦克风")
-	click(t, tt, "网络")
-	click(t, tt, "信令地址")
-	tt.Type("https://example.org")
-	click(t, tt, "音频")
-	waitText(t, tt, "USB 麦克风")
 	click(t, tt, "保存")
 	var saved preferences
 	buf, err := os.ReadFile(path)
 	if err != nil || json.Unmarshal(buf, &saved) != nil {
 		t.Fatal(err, string(buf))
 	}
-	if saved.Server != "wss://example.org" || saved.Microphone != "usb" || saved.General != (generalOptions{StartUnmuted: true, HideTimer: true, ConfirmLeave: true}) {
+	if saved.Microphone != "usb" || saved.General != (generalOptions{StartUnmuted: true, HideTimer: true, ConfirmLeave: true}) {
 		t.Fatal(saved)
 	}
 	if !a.micOn.Peek() || !tt.HasText("入会时开麦") {
 		t.Fatal(tt.Texts())
 	}
-	click(t, tt, "网络模式")
-	click(t, tt, "使用局域网")
+	click(t, tt, "设置")
 	click(t, tt, "常规")
 	click(t, tt, "入会时静音")
 	click(t, tt, "取消")
 	if a.preferences() != saved {
 		t.Fatal("cancel committed changes", a.preferences())
 	}
-	click(t, tt, "网络模式")
-	click(t, tt, "使用局域网")
-	click(t, tt, "信令地址")
-	tt.Type("bad-host")
-	click(t, tt, "常规")
-	click(t, tt, "保存")
-	if !tt.HasText("网络设置") || a.preferences() != saved {
-		t.Fatal("validation did not focus network", tt.Texts())
-	}
-	click(t, tt, "取消")
 	if u := tt.Untracked(); len(u) > 0 {
 		t.Fatal(u)
 	}

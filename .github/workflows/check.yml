@@ -36,27 +36,19 @@ jobs:
           path: dist/
           if-no-files-found: error
 
-  signaling:
+  relay:
     runs-on: ubuntu-latest
     timeout-minutes: 12
-    env:
-      WRANGLER_SEND_METRICS: "false"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: npm
-          cache-dependency-path: worker/package-lock.json
-      - run: npm ci --prefix worker
-      - run: node --test worker/signaling.test.js
-      - run: npm run check --prefix worker
-      - name: Exercise the Worker with Pion clients
+      - run: go test -race -timeout 120s ./...
+      - run: CGO_ENABLED=0 go build -trimpath -o gomeet-server ./cmd/gomeet-server
+      - name: Check private build with a temporary local identity
         run: |
-          npm run dev --prefix worker &
-          trap 'kill $! 2>/dev/null || true' EXIT
-          curl --fail --silent --show-error --retry-connrefused --retry 8 --retry-delay 2 http://127.0.0.1:8787/health
-          GOMEET_TEST_WORKER=ws://127.0.0.1:8787 go test -race -timeout 90s ./internal/meeting
+          umask 077
+          ./gomeet-server -identity "$RUNNER_TEMP/server.json" -init
+          ./gomeet-server -identity "$RUNNER_TEMP/server.json" -client 127.0.0.1:47891 > "$RUNNER_TEMP/client.json"
+          ./scripts/build.sh "$RUNNER_TEMP/client.json"

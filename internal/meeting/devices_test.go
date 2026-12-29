@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ddy314/gomeet/internal/relaytest"
 	"github.com/egoist/mygo/plugins/audiocapture"
 )
 
@@ -24,7 +25,7 @@ func TestAudioRouting(t *testing.T) {
 		}
 		return tone.Open(req)
 	})
-	config := Config{Create: true, Name: "Alice", MicOn: true, Audio: Audio{Microphone: "internal"}}
+	config := Config{Server: relaytest.Start(t), Create: true, Name: "Alice", MicOn: true, Audio: Audio{Microphone: "internal"}}
 	go func() { c.done <- c.Run(ctx, config, func(s State) { c.states <- s }) }()
 	expect := func(id string) {
 		t.Helper()

@@ -9,22 +9,20 @@ import (
 	"strings"
 	"time"
 
-	"github.com/coder/websocket"
-	"github.com/coder/websocket/wsjson"
+	"github.com/ddy314/gomeet/internal/relay"
 	"github.com/egoist/mygo/plugins/audiocapture"
 	"github.com/pion/webrtc/v4"
 )
 
 const (
 	Connected = "已连接"
-	Failed    = "直连失败"
+	Failed    = "连接失败"
 )
 
 type Participant struct {
 	Member
 	Speaking bool
 	Status   string
-	Path     string
 }
 
 type State struct {
@@ -32,7 +30,6 @@ type State struct {
 	Self    Participant
 	Others  []Participant
 	Warning string
-	Hosting bool
 }
 
 type Session struct {
@@ -68,10 +65,7 @@ type room struct {
 	session  *Session
 	notify   func(State)
 	invite   Invite
-	hosting  bool
-	conn     *websocket.Conn
-	api      *webrtc.API
-	rtc      webrtc.Configuration
+	conn     *relay.Conn
 	track    *webrtc.TrackLocalStaticSample
 	outgoing chan message
 	media    chan message
@@ -90,52 +84,25 @@ func (s *Session) Run(parent context.Context, c Config, notify func(State)) erro
 	if err != nil {
 		return err
 	}
-	hosting := invite.Server == ""
-	if hosting && c.Tail.Enabled {
-		server, stop, err := hostTail(ctx, c.Tail, invite.Code)
-		if err != nil {
-			return err
-		}
-		defer stop()
-		invite.Server = server
-	} else if hosting {
-		server, stop, err := host(ctx, localAddr(), invite.Code)
-		if err != nil {
-			return errors.New("无法在本机创建会议，请检查网络设置")
-		}
-		defer stop()
-		invite.Server = server
-	}
-	settings, rtc, err := networkSettings(ctx, invite.Local() || invite.Tailnet(), c.Route)
-	if err != nil {
-		return err
-	}
 	conn, welcome, err := dial(ctx, invite, c)
 	if err != nil {
 		return err
 	}
-	defer conn.CloseNow()
-	api, err := newAPI(settings)
-	if err != nil {
-		return err
-	}
+	defer conn.Close()
+	invite.Code = welcome.Code
 	track, err := webrtc.NewTrackLocalStaticSample(voiceCodec, "voice", "gomeet")
 	if err != nil {
 		return err
 	}
 	r := &room{
-		ctx: ctx, session: s, audio: c.Audio, notify: notify, invite: invite, hosting: hosting, conn: conn, api: api, track: track,
-		outgoing: make(chan message, 128), me: welcome.Member, peers: make(map[string]*peer),
-	}
-	if invite.Tailnet() {
-		r.media = make(chan message, 32)
+		ctx: ctx, session: s, audio: c.Audio, notify: notify, invite: invite, conn: conn, track: track,
+		outgoing: make(chan message, 128), media: make(chan message, 64), me: welcome.Member, peers: make(map[string]*peer),
 	}
 	if s.play == nil {
 		r.mixer.wake = make(chan struct{}, 1)
 		s.play = r.mixer.play
 	}
 	defer r.mixer.close()
-	r.rtc = rtc
 	defer func() {
 		cancel()
 		if r.mic != nil {
@@ -159,19 +126,14 @@ func (s *Session) Run(parent context.Context, c Config, notify func(State)) erro
 	return r.loop()
 }
 
-func (r *room) send(msg message) error {
-	if (msg.Type == "tail-media" || len(msg.Packet) > 0) && !r.invite.Tailnet() {
-		return errors.New("媒体仅限 Tailscale 会议")
-	}
-	return write(r.ctx, r.conn, msg)
-}
+func (r *room) send(msg message) error { return r.conn.Send(msg) }
 
 func (r *room) publish() {
-	state := State{Invite: r.invite, Self: Participant{Member: r.me}, Hosting: r.hosting, Warning: r.warning}
+	state := State{Invite: r.invite, Self: Participant{Member: r.me}, Warning: r.warning}
 	state.Self.Muted = r.mic == nil
 	state.Self.Speaking = r.mic != nil && r.mic.meter.active()
 	for _, p := range r.peers {
-		state.Others = append(state.Others, Participant{p.Member, !p.Muted && p.meter.active(), p.status(), p.path()})
+		state.Others = append(state.Others, Participant{p.Member, !p.Muted && p.meter.active(), p.status()})
 	}
 	slices.SortFunc(state.Others, func(a, b Participant) int { return strings.Compare(a.ID, b.ID) })
 	r.mixer.update(r.audio)
@@ -225,6 +187,8 @@ func (r *room) toggleMic() error {
 
 func (r *room) handle(msg message) error {
 	switch msg.Type {
+	case "ping":
+		return r.send(message{Type: "pong"})
 	case "join":
 		return r.add(msg.Member, false)
 	case "leave":
@@ -236,8 +200,8 @@ func (r *room) handle(msg message) error {
 		if p := r.peers[msg.From]; p != nil {
 			p.Muted = msg.Muted
 		}
-	case "tail-media":
-		if p := r.peers[msg.From]; p != nil && p.link != nil && len(msg.Packet) > 0 && len(msg.Packet) <= maxTailPacket {
+	case "media":
+		if p := r.peers[msg.From]; p != nil && p.link != nil && len(msg.Packet) > 0 && len(msg.Packet) <= relay.MaxPacket {
 			_, _ = p.link.incoming.Write(msg.Packet, nil)
 		}
 	case "signal":
@@ -252,40 +216,7 @@ func (r *room) handle(msg message) error {
 }
 
 func (r *room) loop() error {
-	incoming := make(chan message, 64)
-	go func() {
-		defer close(incoming)
-		for {
-			var msg message
-			if err := wsjson.Read(r.ctx, r.conn, &msg); err != nil {
-				return
-			}
-			select {
-			case incoming <- msg:
-			case <-r.ctx.Done():
-				return
-			}
-		}
-	}()
-	// The reader must stay alive to process WebSocket pongs.
-	go func() {
-		ticker := time.NewTicker(25 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-r.ctx.Done():
-				return
-			case <-ticker.C:
-				ctx, cancel := context.WithTimeout(r.ctx, 8*time.Second)
-				err := r.conn.Ping(ctx)
-				cancel()
-				if err != nil {
-					r.conn.CloseNow()
-					return
-				}
-			}
-		}
-	}()
+	incoming := r.conn.Events(r.ctx)
 	ticker := time.NewTicker(120 * time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -313,10 +244,10 @@ func (r *room) loop() error {
 			err = r.send(msg)
 		case msg, ok := <-incoming:
 			if !ok {
-				return errors.New("会议已结束或信令连接中断，请重新加入")
+				return errors.New("与会议服务的连接已中断，请重新加入")
 			}
 			err = r.handle(msg)
-			if msg.Type == "tail-media" && err == nil {
+			if msg.Type == "media" && err == nil {
 				continue
 			}
 		}

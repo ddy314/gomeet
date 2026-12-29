@@ -1,18 +1,21 @@
 #!/bin/sh
-# Build standalone x64 clients. The optional address is public in the binaries.
+# Build the Linux and Windows clients for one private deployment.
 set -eu
+profile=${1:-${GOMEET_PROFILE:-}}
+if [ ! -r "$profile" ]; then
+  echo "Usage: $0 /path/to/client.json" >&2
+  exit 1
+fi
+umask 077
+build=$(mktemp -d /tmp/gomeet-build.XXXXXXXX)
+trap 'rm -f "$build/profile.go" "$build/overlay.json"; rmdir "$build"' EXIT
+(
+  cd "$(dirname "$0")/.."
+  go run ./scripts/profile.go
+) < "$profile" > "$build/profile.go"
 cd "$(dirname "$0")/.."
-server=${GOMEET_SIGNAL:-}
-case "$server" in
-  "" ) flags="-s -w" ;;
-  wss://*|https://*)
-    case "$server" in
-      *[!a-zA-Z0-9./:-]*) echo "Expected a Worker origin" >&2; exit 1 ;;
-    esac
-    flags="-s -w -X main.defaultServer=$server" ;;
-  *) echo "Expected a wss:// or https:// Worker origin" >&2; exit 1 ;;
-esac
+printf '{"Replace":{"profile.go":"%s/profile.go"}}' "$build" > "$build/overlay.json"
 mkdir -p dist
 export CGO_ENABLED=0 GOARCH=amd64
-GOOS=linux go build -trimpath -ldflags "$flags" -o dist/gomeet .
-GOOS=windows go build -trimpath -ldflags "$flags -H windowsgui" -o dist/GoMeet.exe .
+GOOS=linux go build -overlay "$build/overlay.json" -trimpath -ldflags '-s -w' -o dist/gomeet .
+GOOS=windows go build -overlay "$build/overlay.json" -trimpath -ldflags '-s -w -H windowsgui' -o dist/GoMeet.exe .

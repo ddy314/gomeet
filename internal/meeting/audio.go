@@ -22,7 +22,7 @@ const (
 
 	// Allow a delayed TCP read to deliver half a second of speech at once.
 	// This is a ceiling on the backlog, not the initial playout delay.
-	tailFrames = 28
+	streamFrames = 28
 )
 
 type meter struct{ lastVoice atomic.Int64 }
@@ -124,7 +124,7 @@ func newSpeaker(ctx context.Context, m *meter, ordered bool) *speaker {
 	d, _ := opus.NewDecoderWithOutput(sampleRate, 1)
 	capacity := 8
 	if ordered {
-		capacity = tailFrames
+		capacity = streamFrames
 	}
 	return &speaker{
 		ctx: ctx, packets: make(chan *rtp.Packet, capacity), decoder: d, meter: m,
@@ -167,12 +167,12 @@ func (s *speaker) queue(p *rtp.Packet) {
 		s.lost = 0
 	} else if delta < 0 {
 		return
-	} else if s.ordered && delta >= tailFrames {
+	} else if s.ordered && delta >= streamFrames {
 		// Slide the window instead of flushing the entire burst. A large
 		// jump with no overlap is a discontinuity, not a queue of silence.
-		s.next = p.SequenceNumber - (tailFrames - 1)
+		s.next = p.SequenceNumber - (streamFrames - 1)
 		for seq := range s.buffer {
-			if uint16(seq-s.next) >= tailFrames {
+			if uint16(seq-s.next) >= streamFrames {
 				delete(s.buffer, seq)
 			}
 		}

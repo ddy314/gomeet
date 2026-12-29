@@ -8,7 +8,6 @@ import (
 )
 
 func (a *app) home() {
-
 	ui.Column().Style(page, s.Background(dark)).Children(func() {
 		ui.Row().Style(s.Height(84), s.Padding(0, 36)).Children(func() {
 			brand(white)
@@ -21,32 +20,7 @@ func (a *app) home() {
 			ui.Row().Style(s.Width(s.Fill), s.MaxWidth(960), s.Gap(scaledGap)).Children(func() {
 				a.preview()
 				ui.Column().Style(s.Grow(1), s.MaxWidth(360), s.MinWidth(310), s.Gap(16)).Children(func() {
-					ui.Row().Style(s.Margin(0, 0, 10, 0)).Children(func() {
-						ui.Text("语音会议").Style(s.FontSize(29), s.FontWeight(s.Bold), s.TextColor(foreground))
-						ui.Spacer()
-						ui.Button("").Label("网络模式").OnClick(func() {
-							if a.tail.Peek().Enabled {
-								a.settings.Set(tailTab)
-							} else {
-								a.settings.Set(networkTab)
-							}
-						}).Style(ghost, s.Height(34), s.Padding(0, 5), s.Gap(5), s.FontSize(13), s.FontWeight(s.Regular)).Children(func() {
-							ui.Dynamic(func() {
-								switch {
-								case a.tail.Get().Enabled:
-									icon(tailscaleIcon, 16)
-									ui.Text("Tailscale")
-								case a.server.Get() == "":
-									icon(wifi, 16)
-									ui.Text("局域网")
-								default:
-									icon(world, 16)
-									ui.Text("在线会议")
-								}
-							})
-							icon(arrow, 14)
-						})
-					})
+					ui.Text("语音会议").Style(s.FontSize(29), s.FontWeight(s.Bold), s.TextColor(foreground), s.Margin(0, 0, 8, 0))
 					field(a.name, "昵称", "输入你的昵称", user, func() { a.connect(true) })
 					action("新建会议", plus, primary, func() { a.connect(true) })
 					ui.Row().Style(s.Gap(15), s.Margin(3, 0)).Children(func() {
@@ -54,7 +28,7 @@ func (a *app) home() {
 						ui.Text("或").Style(s.FontSize(13), s.TextColor(light))
 						ui.Box().Style(s.Grow(1), s.Height(1), s.Background(line))
 					})
-					field(a.input, "会议邀请", "输入会议号或粘贴邀请", link, func() { a.connect(false) })
+					field(a.input, "会议号", "输入 9 位会议号", numberIcon, func() { a.connect(false) })
 					action("加入会议", nil, subtle, func() { a.connect(false) })
 					ui.Show(func() bool { return a.audioError.Get() != "" }, func() { ui.Text(a.audioError).Style(s.FontSize(13), s.TextColor(danger)) })
 					ui.Show(func() bool { return a.errText.Get() != "" }, func() {

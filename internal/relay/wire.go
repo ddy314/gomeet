@@ -1,0 +1,238 @@
+// Package relay carries room events and encrypted Pion packets over one
+// authenticated connection per client. It never dials participant addresses.
+package relay
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/quic-go/quic-go"
+)
+
+const (
+	MaxMembers = 6
+	MaxPacket  = 4096
+	maxMessage = 32768
+	alpn       = "gomeet/1"
+)
+
+type Member struct {
+	ID    string `json:"id"`
+	Name  string `json:"name"`
+	Muted bool   `json:"muted"`
+	TCP   bool   `json:"tcp,omitempty"`
+}
+
+type Message struct {
+	Type   string          `json:"type"`
+	Code   string          `json:"code,omitempty"`
+	Access string          `json:"access,omitempty"`
+	Member Member          `json:"member,omitzero"`
+	Peers  []Member        `json:"peers,omitempty"`
+	From   string          `json:"from,omitempty"`
+	To     string          `json:"to,omitempty"`
+	Packet []byte          `json:"packet,omitempty"`
+	Data   json.RawMessage `json:"data,omitempty"`
+	Muted  bool            `json:"muted,omitempty"`
+	Status int             `json:"status,omitempty"`
+}
+
+func ValidName(s string) bool {
+	return strings.TrimSpace(s) != "" && utf8.RuneCountInString(s) <= 24 && utf8.ValidString(s) && !strings.ContainsFunc(s, func(r rune) bool { return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) })
+}
+
+func ValidCode(s string) bool {
+	if len(s) != 9 || s[0] == '0' {
+		return false
+	}
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// Endpoint belongs to the private client distribution, not an invitation.
+type Endpoint struct {
+	Address     string
+	Certificate string // base64 DER of the deployment's self-signed certificate
+	Access      string
+}
+
+func (e Endpoint) TLS() (*tls.Config, error) {
+	if _, _, err := net.SplitHostPort(e.Address); err != nil || len(e.Access) < 32 {
+		return nil, errors.New("客户端未配置会议服务")
+	}
+	der, err := base64.StdEncoding.DecodeString(e.Certificate)
+	if err != nil {
+		return nil, err
+	}
+	leaf, err := x509.ParseCertificate(der)
+	if err != nil {
+		return nil, err
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(leaf)
+	return &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: pool, ServerName: "gomeet.invalid", NextProtos: []string{alpn}}, nil
+}
+
+func quicSettings() *quic.Config {
+	return &quic.Config{EnableDatagrams: true, MaxIncomingStreams: 1, MaxIncomingUniStreams: -1,
+		HandshakeIdleTimeout: 5 * time.Second, MaxIdleTimeout: 25 * time.Second, KeepAlivePeriod: 8 * time.Second,
+		MaxStreamReceiveWindow: 256 << 10, MaxConnectionReceiveWindow: 512 << 10}
+}
+
+type stream interface {
+	io.ReadWriter
+	SetWriteDeadline(time.Time) error
+	SetReadDeadline(time.Time) error
+}
+
+type Conn struct {
+	stream stream
+	udp    *quic.Conn
+	tcp    net.Conn
+	once   sync.Once
+}
+
+// Only fall back before sending the initial request. A slow welcome must
+// never create a second meeting or join the same meeting twice.
+func Dial(ctx context.Context, e Endpoint) (*Conn, error) {
+	cfg, err := e.TLS()
+	if err != nil {
+		return nil, err
+	}
+	probe, cancel := context.WithTimeout(ctx, 1800*time.Millisecond)
+	defer cancel()
+	q, err := quic.DialAddr(probe, e.Address, cfg, quicSettings())
+	if err == nil {
+		st, openErr := q.OpenStreamSync(probe)
+		if openErr == nil {
+			return &Conn{stream: st, udp: q}, nil
+		}
+		q.CloseWithError(0, "")
+	}
+	d := tls.Dialer{Config: cfg}
+	c, err := d.DialContext(ctx, "tcp", e.Address)
+	if err != nil {
+		return nil, err
+	}
+	return &Conn{stream: c, tcp: c}, nil
+}
+
+func (c *Conn) TCP() bool { return c.tcp != nil }
+
+func (c *Conn) Close() {
+	c.once.Do(func() {
+		if c.udp != nil {
+			c.udp.CloseWithError(0, "")
+		} else {
+			c.tcp.Close()
+		}
+	})
+}
+
+// A connection has one writer. Small protected media packets go in QUIC
+// datagrams, never waiting on retransmission of earlier voice. Large DTLS
+// handshake flights, control messages and TCP fallback share a framed stream.
+func (c *Conn) Send(m Message) error {
+	b, err := json.Marshal(m)
+	if err != nil {
+		return err
+	}
+	if len(b) > maxMessage {
+		return errors.New("message too large")
+	}
+	if c.udp != nil && m.Type == "media" && len(b) <= 1100 {
+		return c.udp.SendDatagram(b)
+	}
+	if err := c.stream.SetWriteDeadline(time.Now().Add(4 * time.Second)); err != nil {
+		return err
+	}
+	frame := make([]byte, len(b)+2)
+	binary.BigEndian.PutUint16(frame, uint16(len(b)))
+	copy(frame[2:], b)
+	_, err = c.stream.Write(frame)
+	return err
+}
+
+func (c *Conn) Receive(timeout time.Duration) (Message, error) {
+	var m Message
+	if err := c.stream.SetReadDeadline(time.Now().Add(timeout)); err != nil {
+		return m, err
+	}
+	var size [2]byte
+	if _, err := io.ReadFull(c.stream, size[:]); err != nil {
+		return m, err
+	}
+	n := int(binary.BigEndian.Uint16(size[:]))
+	if n == 0 || n > maxMessage {
+		return m, errors.New("invalid frame")
+	}
+	b := make([]byte, n)
+	if _, err := io.ReadFull(c.stream, b); err != nil {
+		return m, err
+	}
+	err := json.Unmarshal(b, &m)
+	return m, err
+}
+
+// Closing the stream is authoritative. Datagram congestion may shed old
+// audio but must not block reliable membership or negotiation messages.
+func (c *Conn) Events(ctx context.Context) <-chan Message {
+	out := make(chan Message, 64)
+	go func() {
+		child, cancel := context.WithCancel(ctx)
+		defer close(out)
+		defer c.Close()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			if c.udp == nil {
+				return
+			}
+			for {
+				b, err := c.udp.ReceiveDatagram(child)
+				if err != nil {
+					return
+				}
+				var m Message
+				if len(b) > 1100 || json.Unmarshal(b, &m) != nil || m.Type != "media" {
+					continue
+				}
+				select {
+				case out <- m:
+				default:
+				}
+			}
+		}()
+		defer func() { cancel(); <-done }()
+		stop := context.AfterFunc(ctx, c.Close)
+		defer stop()
+		for {
+			m, err := c.Receive(40 * time.Second)
+			if err != nil {
+				return
+			}
+			select {
+			case out <- m:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return out
+}

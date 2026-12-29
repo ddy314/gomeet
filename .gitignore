@@ -5,3 +5,6 @@ node_modules/
 .wrangler/
 .dev.vars
 .env
+/gomeet-server
+client.json
+server.json

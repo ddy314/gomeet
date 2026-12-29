@@ -29,7 +29,7 @@ func testFrame(t *testing.T, gain float32) []byte {
 	return data[:n]
 }
 
-func TestTailPlayout(t *testing.T) {
+func TestStreamPlayout(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 		defer cancel()
@@ -67,12 +67,12 @@ func TestTailPlayout(t *testing.T) {
 	})
 }
 
-func TestTailWindow(t *testing.T) {
+func TestStreamWindow(t *testing.T) {
 	s := newSpeaker(t.Context(), &meter{}, true)
-	for i := -10; i < tailFrames; i++ {
+	for i := -10; i < streamFrames; i++ {
 		s.queue(&rtp.Packet{Header: rtp.Header{SequenceNumber: uint16(i)}})
 	}
-	if len(s.buffer) != tailFrames || s.next != 0 {
+	if len(s.buffer) != streamFrames || s.next != 0 {
 		t.Fatalf("wanted newest window across wrap, got %d frames from %d", len(s.buffer), s.next)
 	}
 	s.queue(&rtp.Packet{Header: rtp.Header{SequenceNumber: 600}})
@@ -81,7 +81,7 @@ func TestTailWindow(t *testing.T) {
 	}
 }
 
-func TestTailDelayRecovery(t *testing.T) {
+func TestStreamDelayRecovery(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := newSpeaker(t.Context(), &meter{}, true)
 		silence, voice := testFrame(t, 0), testFrame(t, .25)

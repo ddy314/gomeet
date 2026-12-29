@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"image/color"
@@ -14,13 +15,29 @@ import (
 	"time"
 
 	"github.com/ddy314/gomeet/internal/meeting"
+	"github.com/ddy314/gomeet/internal/relay"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 )
 
-// Set by private builds with -ldflags "-X main.defaultServer=wss://…".
-// An explicit setting, including an empty one for LAN, takes precedence.
-var defaultServer string
+func loadProfile() relay.Endpoint {
+	var data []byte
+	if bundledProfile != "" {
+		data, _ = base64.StdEncoding.DecodeString(bundledProfile)
+	} else if path := os.Getenv("GOMEET_PROFILE"); path != "" {
+		data, _ = os.ReadFile(path)
+	} else if executable, err := os.Executable(); err == nil {
+		data, _ = os.ReadFile(filepath.Join(filepath.Dir(executable), "client.json"))
+	}
+	var endpoint relay.Endpoint
+	if json.Unmarshal(data, &endpoint) != nil {
+		return relay.Endpoint{}
+	}
+	if _, err := endpoint.TLS(); err != nil {
+		return relay.Endpoint{}
+	}
+	return endpoint
+}
 
 type generalOptions struct {
 	StartUnmuted bool `json:"startUnmuted,omitempty"`
@@ -29,19 +46,16 @@ type generalOptions struct {
 }
 
 type preferences struct {
-	Tail       meeting.TailOptions `json:"tailscale,omitzero"`
-	Route      string              `json:"route,omitempty"`
-	General    generalOptions      `json:"general,omitzero"`
-	Name       string              `json:"name"`
-	Server     string              `json:"server"`
-	Microphone string              `json:"microphone,omitempty"`
-	Speaker    string              `json:"speaker,omitempty"`
+	General    generalOptions `json:"general,omitzero"`
+	Name       string         `json:"name"`
+	Microphone string         `json:"microphone,omitempty"`
+	Speaker    string         `json:"speaker,omitempty"`
 }
 
 func main() {
 	dir, err := os.UserConfigDir()
 	var file string
-	prefs := preferences{Server: defaultServer}
+	var prefs preferences
 	if err == nil {
 		file = filepath.Join(dir, "GoMeet", "settings.json")
 		if data, err := os.ReadFile(file); err == nil {
@@ -51,16 +65,10 @@ func main() {
 	if prefs.Name == "" {
 		prefs.Name = "访客"
 	}
-	if server := os.Getenv("GOMEET_SIGNAL"); server != "" {
-		prefs.Server = server
-	}
 	mygo.App.SetName("GoMeet")
 	mygo.App.WhenReady(func() {
 		a := newApp(prefs, file)
-		if len(os.Args) == 2 && os.Args[1] == "--setup-tailscale" {
-			a.setupTail = true
-			a.settings.Set(tailTab)
-		}
+		a.endpoint = loadProfile()
 		win := mygo.NewWindow(mygo.WindowOptions{
 			Title: "GoMeet", Width: 1056, Height: 664, MinWidth: 800, MinHeight: 560,
 			UseContentSize: true, BackgroundColor: "#131821", Content: ui.View(a.view),
@@ -77,30 +85,27 @@ func main() {
 }
 
 type app struct {
-	tail                         *ui.Signal[meeting.TailOptions]
-	setupTail                    bool
-	route                        *ui.Signal[string]
-	audio                        *ui.Signal[meeting.Audio]
-	settings                     *ui.Signal[string]
-	general                      *ui.Signal[generalOptions]
-	audioError                   *ui.Signal[string]
-	listDevices                  func() (meeting.Devices, error)
-	file                         string
-	name, server, input, errText *ui.Signal[string]
-	micOn, busy, inCall          *ui.Signal[bool]
-	state                        *ui.Signal[*meeting.State]
-	session                      *meeting.Session
-	cancel                       context.CancelFunc
-	started                      time.Time
-	now                          *ui.Signal[time.Time]
+	endpoint             relay.Endpoint
+	audio                *ui.Signal[meeting.Audio]
+	settings             *ui.Signal[string]
+	general              *ui.Signal[generalOptions]
+	audioError           *ui.Signal[string]
+	listDevices          func() (meeting.Devices, error)
+	file                 string
+	name, input, errText *ui.Signal[string]
+	micOn, busy, inCall  *ui.Signal[bool]
+	state                *ui.Signal[*meeting.State]
+	session              *meeting.Session
+	cancel               context.CancelFunc
+	started              time.Time
+	now                  *ui.Signal[time.Time]
 }
 
 func newApp(p preferences, file string) *app {
 	return &app{
-		tail: ui.NewSignal(p.Tail), route: ui.NewSignal(p.Route),
 		audio:   ui.NewSignal(meeting.Audio{Microphone: p.Microphone, Speaker: p.Speaker}),
 		general: ui.NewSignal(p.General), audioError: ui.NewSignal(""), listDevices: meeting.ListDevices,
-		file: file, name: ui.NewSignal(p.Name), server: ui.NewSignal(p.Server), input: ui.NewSignal(""),
+		file: file, name: ui.NewSignal(p.Name), input: ui.NewSignal(""),
 		errText: ui.NewSignal(""), settings: ui.NewSignal(""), micOn: ui.NewSignal(p.General.StartUnmuted),
 		busy: ui.NewSignal(false), inCall: ui.NewSignal(false), state: ui.NewSignal(&meeting.State{}),
 		now: ui.NewSignal(time.Now()),
@@ -108,7 +113,7 @@ func newApp(p preferences, file string) *app {
 }
 
 func (a *app) preferences() preferences {
-	return preferences{Tail: a.tail.Peek(), Route: a.route.Peek(), Name: strings.TrimSpace(a.name.Peek()), Server: a.server.Peek(), Microphone: a.audio.Peek().Microphone, Speaker: a.audio.Peek().Speaker, General: a.general.Peek()}
+	return preferences{Name: strings.TrimSpace(a.name.Peek()), Microphone: a.audio.Peek().Microphone, Speaker: a.audio.Peek().Speaker, General: a.general.Peek()}
 }
 
 func (a *app) save(p preferences) error {
@@ -145,7 +150,7 @@ func (a *app) connect(create bool) {
 	if a.session != nil {
 		return
 	}
-	config := meeting.Config{Tail: a.tail.Peek(), Route: a.route.Peek(), Create: create, Name: a.name.Peek(), Input: a.input.Peek(), Server: a.server.Peek(), MicOn: a.micOn.Peek(), Audio: a.audio.Peek()}
+	config := meeting.Config{Create: create, Name: a.name.Peek(), Input: a.input.Peek(), Server: a.endpoint, MicOn: a.micOn.Peek(), Audio: a.audio.Peek()}
 	if _, err := config.Resolve(); err != nil {
 		a.errText.Set(err.Error())
 		return
