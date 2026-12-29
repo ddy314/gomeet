@@ -14,11 +14,11 @@ import (
 
 // Pion SRTP writes into a 1492-byte buffer. Keep single RTP packets
 // small, then bundle encrypted slices up to the room record size. The
-// relay routes records over 1100 JSON bytes to the ordered stream, so
+// legacy relay uses JSON size and v2 uses encrypted packet length, so
 // pad short tails to prevent them racing past the frame's first slice.
 // Voice and ICE continue using independent low-latency datagrams.
 const (
-	reliableMinimum = 810
+	reliableMinimum = relay.OrderedMinimum
 	videoPT         = 102
 	videoMTU        = 1240
 	bundleHeader    = "\xf9GV1"
@@ -213,7 +213,9 @@ func (r *room) packetWriter(ctx context.Context, id string, soundID *atomic.Uint
 		if audioRTP(packet) {
 			if binary.BigEndian.Uint32(packet[8:]) == soundID.Load() {
 				generation = r.soundGeneration.Load()
-				packet = sound.add(packet, r.soundBatch.Load(), generation)
+				batch := r.soundBatch.Load()
+				packet = sound.add(packet, batch, generation)
+				owned = batch > 1
 				if len(packet) == 0 {
 					return
 				}
@@ -223,7 +225,9 @@ func (r *room) packetWriter(ctx context.Context, id string, soundID *atomic.Uint
 					packet = p.voice.tx.encode(packet, epoch, time.Now(), unreliable)
 					owned = true
 				} else if unreliable {
+					before := len(packet)
 					packet = repair.wrap(packet, epoch, time.Now())
+					owned = len(packet) > before // wrap allocated a new bundle
 				}
 			}
 		}

@@ -31,6 +31,7 @@ type participant struct {
 	code string
 	conn *Conn
 	out  chan Message
+	live chan Message
 }
 
 const controlReserve = 2 * MaxMembers
@@ -39,7 +40,7 @@ func Listen(address string, cert tls.Certificate, access string) (*Server, error
 	if len(access) < 32 {
 		return nil, errors.New("missing private deployment access key")
 	}
-	config := &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13, NextProtos: []string{alpn}}
+	config := &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13, NextProtos: []string{binaryALPN, alpn}}
 	tcp, err := tls.Listen("tcp4", address, config)
 	if err != nil {
 		return nil, err
@@ -92,7 +93,7 @@ func (s *Server) Serve(parent context.Context) error {
 						<-s.slots
 						return
 					}
-					s.handle(ctx, &Conn{stream: st, udp: q})
+					s.handle(ctx, &Conn{stream: st, udp: q, v2: q.ConnectionState().TLS.NegotiatedProtocol == binaryALPN})
 				}()
 			default:
 				q.CloseWithError(0, "")
@@ -116,7 +117,11 @@ func (s *Server) handle(parent context.Context, c *Conn) {
 	if err != nil || subtle.ConstantTimeCompare([]byte(hello.Access), []byte(s.access)) != 1 {
 		return
 	}
-	p := &participant{Member: Member{ID: rand.Text(), Name: hello.Member.Name, Muted: true, TCP: c.TCP()}, conn: c, out: make(chan Message, 64+controlReserve)}
+	// TCP accepts lazily. Reading the JSON hello completed the handshake.
+	if tcp, ok := c.tcp.(*tls.Conn); ok {
+		c.v2 = tcp.ConnectionState().NegotiatedProtocol == binaryALPN
+	}
+	p := &participant{live: make(chan Message, 16), Member: Member{ID: rand.Text(), Name: hello.Member.Name, Muted: true, TCP: c.TCP()}, conn: c, out: make(chan Message, 64+controlReserve)}
 	if status := s.enter(p, hello); status != 0 {
 		if c.Send(Message{Type: "error", Status: status}) == nil {
 			_, _ = c.Receive(time.Second)
@@ -124,6 +129,10 @@ func (s *Server) handle(parent context.Context, c *Conn) {
 		return
 	}
 	defer s.leave(p)
+	// Send the welcome before either worker can forward other media.
+	if c.Send(<-p.out) != nil {
+		return
+	}
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	go func() {
@@ -141,6 +150,21 @@ func (s *Server) handle(parent context.Context, c *Conn) {
 			}
 			if c.Send(m) != nil {
 				return
+			}
+		}
+	}()
+	// Live speech must not wait for a full video stream window. QUIC
+	// datagrams bypass writeMu. On TCP, compete for it between records.
+	go func() {
+		defer cancel()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case m := <-p.live:
+				if c.Send(m) != nil {
+					return
+				}
 			}
 		}
 	}()
@@ -255,7 +279,22 @@ func (s *Server) route(p *participant, m Message) bool {
 }
 
 func (p *participant) send(m Message) {
-	// Producers hold the room lock. Keep the FIFO order, but reserve space
+	// Small records fit a datagram even on v1 with current member IDs.
+	// Keep only recent live packets. The room lock serializes producers.
+	if p.live != nil && m.Type == "media" && len(m.Packet) <= 740 {
+		select {
+		case p.live <- m:
+			return
+		default:
+		}
+		select {
+		case <-p.live:
+		default:
+		}
+		p.live <- m
+		return
+	}
+	// Keep the ordered FIFO, but reserve space
 	// for control events (e.g. stop sharing and mute) during video bursts.
 	if m.Type == "media" && len(p.out) >= max(1, cap(p.out)-controlReserve) {
 		return

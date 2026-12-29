@@ -26,6 +26,7 @@ const (
 	MaxPacket  = 4096
 	maxMessage = 32768
 	alpn       = "gomeet/1"
+	binaryALPN = "gomeet/2"
 )
 
 type Member struct {
@@ -86,7 +87,7 @@ func (e Endpoint) TLS() (*tls.Config, error) {
 	}
 	pool := x509.NewCertPool()
 	pool.AddCert(leaf)
-	return &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: pool, ServerName: "gomeet.invalid", NextProtos: []string{alpn}}, nil
+	return &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: pool, ServerName: "gomeet.invalid", NextProtos: []string{binaryALPN, alpn}}, nil
 }
 
 func quicSettings() *quic.Config {
@@ -107,6 +108,7 @@ type Conn struct {
 	udp     *quic.Conn
 	tcp     net.Conn
 	once    sync.Once
+	v2      bool // negotiated once during TLS handshake
 }
 
 // Only fall back before sending the initial request. A slow welcome must
@@ -122,7 +124,7 @@ func Dial(ctx context.Context, e Endpoint) (*Conn, error) {
 	if err == nil {
 		st, openErr := q.OpenStreamSync(probe)
 		if openErr == nil {
-			return &Conn{stream: st, udp: q}, nil
+			return &Conn{stream: st, udp: q, v2: q.ConnectionState().TLS.NegotiatedProtocol == binaryALPN}, nil
 		}
 		q.CloseWithError(0, "")
 	}
@@ -131,7 +133,7 @@ func Dial(ctx context.Context, e Endpoint) (*Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Conn{stream: c, tcp: c}, nil
+	return &Conn{stream: c, tcp: c, v2: c.(*tls.Conn).ConnectionState().NegotiatedProtocol == binaryALPN}, nil
 }
 
 func (c *Conn) TCP() bool { return c.tcp != nil }
@@ -150,25 +152,38 @@ func (c *Conn) Close() {
 // datagrams, never waiting on retransmission of earlier voice. Large DTLS
 // handshake flights, control messages and TCP fallback share a framed stream.
 func (c *Conn) Send(m Message) error {
-	b, err := json.Marshal(m)
-	if err != nil {
-		return err
+	var frame []byte
+	if m.Type == "media" {
+		buf := mediaFrames.Get().(*mediaFrame)
+		defer mediaFrames.Put(buf)
+		var err error
+		frame, err = appendMedia(buf[:2], m, c.v2)
+		if err != nil {
+			return err
+		}
+		if c.udp != nil && len(m.Packet) < OrderedMinimum && len(frame)-2 <= maxDatagram {
+			return c.udp.SendDatagram(frame[2:])
+		}
+	} else {
+		b, err := json.Marshal(m)
+		if err != nil {
+			return err
+		}
+		if len(b) > maxMessage {
+			return errors.New("message too large")
+		}
+		frame = append([]byte{0, 0}, b...)
 	}
-	if len(b) > maxMessage {
-		return errors.New("message too large")
-	}
-	if c.udp != nil && m.Type == "media" && len(b) <= 1100 {
-		return c.udp.SendDatagram(b)
-	}
+	binary.BigEndian.PutUint16(frame, uint16(len(frame)-2))
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	if err := c.stream.SetWriteDeadline(time.Now().Add(4 * time.Second)); err != nil {
 		return err
 	}
-	frame := make([]byte, len(b)+2)
-	binary.BigEndian.PutUint16(frame, uint16(len(b)))
-	copy(frame[2:], b)
-	_, err = c.stream.Write(frame)
+	n, err := c.stream.Write(frame)
+	if n != len(frame) && err == nil {
+		return io.ErrShortWrite
+	}
 	return err
 }
 
@@ -189,8 +204,7 @@ func (c *Conn) Receive(timeout time.Duration) (Message, error) {
 	if _, err := io.ReadFull(c.stream, b); err != nil {
 		return m, err
 	}
-	err := json.Unmarshal(b, &m)
-	return m, err
+	return decodeMessage(b, c.v2)
 }
 
 // Closing the stream is authoritative. Datagram congestion may shed old
@@ -212,8 +226,11 @@ func (c *Conn) Events(ctx context.Context) <-chan Message {
 				if err != nil {
 					return
 				}
-				var m Message
-				if len(b) > 1100 || json.Unmarshal(b, &m) != nil || m.Type != "media" {
+				if len(b) > maxDatagram {
+					continue
+				}
+				m, err := decodeMessage(b, c.v2)
+				if err != nil || m.Type != "media" || len(m.Packet) >= OrderedMinimum {
 					continue
 				}
 				select {
