@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"image/png"
 	"os"
 	"path/filepath"
@@ -69,6 +70,13 @@ func TestDesktop(t *testing.T) {
 	tt.Advance(time.Second)
 	shot(t, tt, "waiting")
 	click(t, tt, "复制邀请")
+	if !tt.HasText("已复制") {
+		t.Fatal("missing copy feedback", tt.Texts())
+	}
+	tt.Advance(2 * time.Second)
+	if tt.HasText("已复制") || !tt.HasText("复制邀请") {
+		t.Fatal("copy label did not reset", tt.Texts())
+	}
 	invitation := tt.Clipboard()
 	if !strings.Contains(invitation, "/v1/rooms/") {
 		t.Fatal("no invitation on clipboard", invitation)
@@ -93,6 +101,21 @@ func TestDesktop(t *testing.T) {
 		t.Fatal(tt.Texts(), other.Texts())
 	}
 	shot(t, tt, "call")
+	app.listDevices = testDevices
+	click(t, tt, "选择音频设备")
+	waitText(t, tt, "选择麦克风")
+	shot(t, tt, "call-devices")
+	click(t, tt, "USB 麦克风")
+	click(t, tt, "选择音频设备")
+	waitText(t, tt, "选择扬声器")
+	click(t, tt, "停用电脑音频")
+	if !tt.HasText("启用电脑音频") {
+		t.Fatal(tt.Texts())
+	}
+	click(t, tt, "启用电脑音频")
+	if !tt.HasText("打开麦克风") {
+		t.Fatal(tt.Texts())
+	}
 	click(t, tt, "结束会议")
 	if !tt.HasText("确认结束") {
 		t.Fatal(tt.Texts())
@@ -114,4 +137,100 @@ func TestDesktop(t *testing.T) {
 	if u := tt.Untracked(); len(u) > 0 {
 		t.Errorf("untracked reads: %v", u)
 	}
+}
+
+func waitText(t *testing.T, tt *ui.Tester, want string) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if tt.HasText(want) {
+			tt.Advance(250 * time.Millisecond)
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("missing %q: %v", want, tt.Texts())
+}
+
+func TestAudioMenu(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settings.json")
+	app := newApp(preferences{Name: "小夏"}, path)
+	app.listDevices = testDevices
+	tt := ui.NewTester(app.view, 1056, 664)
+	open := func() {
+		click(t, tt, "选择音频设备")
+		waitText(t, tt, "选择扬声器")
+		if !tt.HasText("系统默认（内置麦克风）") || !tt.HasText("系统默认（蓝牙耳机）") {
+			t.Fatal(tt.Texts())
+		}
+	}
+	open()
+	shot(t, tt, "devices")
+	click(t, tt, "内置扬声器")
+	open()
+	click(t, tt, "USB 麦克风")
+	if got := app.audio.Peek(); got.Speaker != "speaker" || got.Microphone != "usb" || app.micOn.Peek() {
+		t.Fatal(got)
+	}
+	data, err := os.ReadFile(path)
+	var p preferences
+	if err != nil || json.Unmarshal(data, &p) != nil || p.Speaker != "speaker" || p.Microphone != "usb" {
+		t.Fatalf("preferences %s, %v", data, err)
+	}
+	open()
+	click(t, tt, "音频设置")
+	waitText(t, tt, "刷新设备")
+	waitText(t, tt, "USB 麦克风")
+	shot(t, tt, "audio-settings")
+	click(t, tt, "扬声器")
+	shot(t, tt, "audio-select")
+	click(t, tt, "内置扬声器")
+	click(t, tt, "刷新设备")
+	waitText(t, tt, "内置扬声器")
+	click(t, tt, "保存")
+	click(t, tt, "入会麦克风")
+	open()
+	click(t, tt, "停用电脑音频")
+	if !app.audio.Peek().Disabled || app.micOn.Peek() {
+		t.Fatal("did not disable audio")
+	}
+	click(t, tt, "入会麦克风")
+	if app.audio.Peek().Disabled || app.micOn.Peek() {
+		t.Fatal("should restore playback only")
+	}
+	tt.Resize(800, 560)
+	open()
+	shot(t, tt, "compact-devices")
+	tt.Scroll(ui.Point{X: 280, Y: 235}, 0, 160)
+	tt.Advance(300 * time.Millisecond)
+	click(t, tt, "蓝牙耳机麦克风")
+	if app.audio.Peek().Microphone != "headset" {
+		t.Fatal("last item unreachable")
+	}
+	open()
+	click(t, tt, "系统默认（蓝牙耳机）")
+	if app.audio.Peek().Speaker != "" {
+		t.Fatal("did not restore default")
+	}
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Fatal(u)
+	}
+}
+
+func testDevices() (meeting.Devices, error) {
+	return meeting.Devices{
+		Speakers: []meeting.Device{
+			{ID: "hdmi3", Name: "700 Series Chipset Family HD Audio HDMI / DisplayPort 3 Output (Stereo)"},
+			{ID: "hdmi2", Name: "700 Series Chipset Family HD Audio HDMI / DisplayPort 2 Output (Stereo)"},
+			{ID: "hdmi1", Name: "700 Series Chipset Family HD Audio HDMI / DisplayPort 1 Output (Stereo)"},
+			{ID: "speaker", Name: "内置扬声器"},
+			{ID: "bt", Name: "蓝牙耳机", Default: true},
+		},
+		Microphones: []meeting.Device{
+			{ID: "mic", Name: "内置麦克风", Default: true},
+			{ID: "usb", Name: "USB 麦克风"},
+			{ID: "headset", Name: "蓝牙耳机麦克风"},
+		},
+	}, nil
 }

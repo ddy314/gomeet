@@ -6,6 +6,7 @@ require (
 	github.com/coder/websocket v1.8.17
 	github.com/egoist/mygo v1.0.0-beta.18
 	github.com/google/uuid v1.6.0
+	github.com/intermernet/gominiaudio v0.0.5
 	github.com/pion/opus v0.2.0
 	github.com/pion/rtp v1.10.6
 	github.com/pion/webrtc/v4 v4.2.32

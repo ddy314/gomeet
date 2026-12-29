@@ -23,8 +23,10 @@ import (
 var defaultServer string
 
 type preferences struct {
-	Name   string `json:"name"`
-	Server string `json:"server"`
+	Name       string `json:"name"`
+	Server     string `json:"server"`
+	Microphone string `json:"microphone,omitempty"`
+	Speaker    string `json:"speaker,omitempty"`
 }
 
 func main() {
@@ -48,7 +50,7 @@ func main() {
 		a := newApp(prefs, file)
 		win := mygo.NewWindow(mygo.WindowOptions{
 			Title: "GoMeet", Width: 1056, Height: 664, MinWidth: 800, MinHeight: 560,
-			UseContentSize: true, BackgroundColor: "#ffffff", Content: ui.View(a.view),
+			UseContentSize: true, BackgroundColor: "#131821", Content: ui.View(a.view),
 		})
 		var buf bytes.Buffer
 		if png.Encode(&buf, logo.Image(128, 128, color.White)) == nil {
@@ -62,6 +64,10 @@ func main() {
 }
 
 type app struct {
+	audio                         *ui.Signal[meeting.Audio]
+	audioSettings                 *ui.Signal[bool]
+	audioError                    *ui.Signal[string]
+	listDevices                   func() (meeting.Devices, error)
 	file                          string
 	name, server, input, errText  *ui.Signal[string]
 	settings, micOn, busy, inCall *ui.Signal[bool]
@@ -74,6 +80,8 @@ type app struct {
 
 func newApp(p preferences, file string) *app {
 	return &app{
+		audio:         ui.NewSignal(meeting.Audio{Microphone: p.Microphone, Speaker: p.Speaker}),
+		audioSettings: ui.NewSignal(false), audioError: ui.NewSignal(""), listDevices: meeting.ListDevices,
 		file: file, name: ui.NewSignal(p.Name), server: ui.NewSignal(p.Server), input: ui.NewSignal(""),
 		errText: ui.NewSignal(""), settings: ui.NewSignal(false), micOn: ui.NewSignal(false),
 		busy: ui.NewSignal(false), inCall: ui.NewSignal(false), state: ui.NewSignal(&meeting.State{}),
@@ -88,7 +96,7 @@ func (a *app) save(server string) error {
 	if err := os.MkdirAll(filepath.Dir(a.file), 0700); err != nil {
 		return err
 	}
-	data, err := json.Marshal(preferences{strings.TrimSpace(a.name.Peek()), server})
+	data, err := json.Marshal(preferences{Name: strings.TrimSpace(a.name.Peek()), Server: server, Microphone: a.audio.Peek().Microphone, Speaker: a.audio.Peek().Speaker})
 	if err != nil {
 		return err
 	}
@@ -114,7 +122,7 @@ func (a *app) connect(create bool) {
 	if a.session != nil {
 		return
 	}
-	config := meeting.Config{Create: create, Name: a.name.Peek(), Input: a.input.Peek(), Server: a.server.Peek(), MicOn: a.micOn.Peek()}
+	config := meeting.Config{Create: create, Name: a.name.Peek(), Input: a.input.Peek(), Server: a.server.Peek(), MicOn: a.micOn.Peek(), Audio: a.audio.Peek()}
 	if _, err := config.Resolve(); err != nil {
 		a.errText.Set(err.Error())
 		return
@@ -155,9 +163,13 @@ func (a *app) connect(create bool) {
 
 func (a *app) view() {
 	c := ui.Current()
-	theme := *ui.LightTheme()
+	theme := *ui.DarkTheme()
+	theme.Background, theme.Surface, theme.Border = dark, raised, line
+	theme.SurfaceHover, theme.SurfacePressed = hover, tile
+	theme.Inverse, theme.InverseText = hover, foreground
+	theme.MenuHighlight, theme.MenuHighlightText = hover, white
 	theme.Accent, theme.AccentHover, theme.AccentPressed = blue, blueHover, blueDown
-	theme.Text, theme.TextMuted = ink, gray
+	theme.Text, theme.TextMuted = foreground, light
 	theme.Font = "Inter, Segoe UI, Noto Sans CJK SC, Microsoft YaHei UI, sans-serif"
 	theme.FontSize = 15
 	c.SetTheme(&theme)
@@ -170,6 +182,7 @@ func (a *app) view() {
 	stop = c.After(time.Second, tick)
 	ui.OnCleanup(func() { stop(); a.stop() })
 	ui.Show(a.inCall, a.roomView, a.home)
+	ui.Dialog(a.audioSettings, a.audioPanel)
 }
 
 func (a *app) clock() string {

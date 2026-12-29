@@ -12,12 +12,8 @@ import (
 )
 
 var (
-	dark    = s.Hex("#131821")
-	light   = s.Hex("#c1cada")
-	tile    = s.Hex("#242c3c")
-	mint    = s.Hex("#56dbac")
 	control = s.Of(button, s.Radius(24), s.Padding(0, 22), s.TextColor(white), s.FontSize(15),
-		s.Background(s.Hex("#30394b")), s.Hover(s.Background(s.Hex("#424f67"))), s.Pressed(s.Background(tile)))
+		s.Background(raised), s.Hover(s.Background(s.Hex("#424f67"))), s.Pressed(s.Background(tile)))
 	leaveStyle   = s.Of(control, s.Background(s.Hex("#dd3947")), s.Hover(s.Background(s.Hex("#ed4655"))), s.Pressed(s.Background(s.Hex("#ba2d39"))))
 	avatarColors = []s.Color{blue, s.Hex("#7c5ad6"), s.Hex("#128578"), s.Hex("#b25727"), s.Hex("#b04f81"), s.Hex("#297eb1")}
 )
@@ -48,6 +44,10 @@ func (a *app) roomView() {
 	})
 	muted := func() bool { return a.state.Get().Self.Muted }
 	toggle := func() {
+		if a.audio.Peek().Disabled {
+			a.toggleAudio()
+			return
+		}
 		if a.session != nil {
 			a.session.ToggleMic()
 		}
@@ -103,6 +103,9 @@ func (a *app) roomView() {
 		ui.Dynamic(func() {
 			state := a.state.Get()
 			warning := state.Warning
+			if warning == "" {
+				warning = a.audioError.Get()
+			}
 			for _, p := range state.Others {
 				if p.Status == meeting.Failed && warning == "" {
 					warning = "有成员无法直连。请尝试切换网络后重新加入。"
@@ -114,15 +117,21 @@ func (a *app) roomView() {
 		})
 		ui.Row().Style(s.Height(96), s.Gap(14), s.Justify(s.Center)).Children(func() {
 			micLabel := func() string {
+				if a.audio.Get().Disabled {
+					return "启用电脑音频"
+				}
 				if muted() {
 					return "打开麦克风"
 				}
 				return "静音"
 			}
-			ui.Button("").Label(micLabel).Tooltip("切换麦克风  Ctrl+M").OnClick(toggle).
-				Style(control, s.Width(158), s.When(muted, s.TextColor(s.Hex("#ffaeb0")))).Children(func() {
-				ui.Show(muted, func() { icon(micOff, 20) }, func() { icon(mic, 20) })
-				ui.Text(micLabel)
+			ui.Row().Style(s.Gap(1)).Children(func() {
+				ui.Button("").Label(micLabel).Tooltip("切换麦克风  Ctrl+M").OnClick(toggle).
+					Style(control, s.Width(148), s.Padding(0, 6, 0, 14), s.Radius(24, 0, 0, 24), s.When(muted, s.TextColor(s.Hex("#ffaeb0")))).Children(func() {
+					ui.Show(muted, func() { icon(micOff, 20) }, func() { icon(mic, 20) })
+					ui.Text(micLabel)
+				})
+				a.deviceMenu(control)
 			})
 			ui.Button("").Label("复制邀请").Style(control, s.Width(144)).OnClick(copyInvite).Children(func() {
 				icon(copyIcon, 19)
@@ -137,7 +146,7 @@ func (a *app) roomView() {
 		})
 	})
 	ui.Dialog(confirm, func(panel ui.Element) {
-		panel.Style(s.Padding(26), s.Gap(20), s.Radius(16))
+		panel.Style(s.Padding(26), s.Gap(20), s.Radius(16), s.Background(surface))
 		ui.Text("结束局域网会议？").Style(s.FontSize(19), s.FontWeight(s.Bold))
 		ui.Text("你是本次会议的发起人，结束后所有人都会离开。")
 		ui.Row().Style(s.Gap(12), s.Justify(s.End)).Children(func() {

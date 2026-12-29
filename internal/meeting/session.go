@@ -11,7 +11,6 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
-	"github.com/egoist/mygo/audio"
 	"github.com/egoist/mygo/plugins/audiocapture"
 	"github.com/pion/webrtc/v4"
 )
@@ -36,20 +35,34 @@ type State struct {
 }
 
 type Session struct {
-	toggle  chan struct{}
-	backend audiocapture.Backend
-	play    func(context.Context, *speaker)
+	commands chan func(*room) error
+	done     chan struct{}
+	backend  audiocapture.Backend
+	play     func(context.Context, *speaker)
 }
 
-func New() *Session { return &Session{toggle: make(chan struct{}, 1), play: play} }
-func (s *Session) ToggleMic() {
+func New() *Session {
+	return &Session{commands: make(chan func(*room) error, 16), done: make(chan struct{})}
+}
+
+// Keep changes ordered. Coalescing disable + enable into a single event
+// could leave an active microphone transmitting after re-enabling sound.
+func (s *Session) enqueue(fn func(*room) error) {
 	select {
-	case s.toggle <- struct{}{}:
-	default:
+	case s.commands <- fn:
+	case <-s.done:
 	}
 }
 
+func (s *Session) ToggleMic() { s.enqueue((*room).toggleMic) }
+
+func (s *Session) SetAudio(opts Audio) {
+	s.enqueue(func(r *room) error { return r.changeAudio(opts) })
+}
+
 type room struct {
+	audio    Audio
+	mixer    mixer
 	ctx      context.Context
 	session  *Session
 	notify   func(State)
@@ -68,6 +81,7 @@ type room struct {
 }
 
 func (s *Session) Run(parent context.Context, c Config, notify func(State)) error {
+	defer close(s.done)
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	invite, err := c.Resolve()
@@ -97,9 +111,14 @@ func (s *Session) Run(parent context.Context, c Config, notify func(State)) erro
 		return err
 	}
 	r := &room{
-		ctx: ctx, session: s, notify: notify, invite: invite, hosting: hosting, conn: conn, api: api, track: track,
+		ctx: ctx, session: s, audio: c.Audio, notify: notify, invite: invite, hosting: hosting, conn: conn, api: api, track: track,
 		outgoing: make(chan message, 128), me: welcome.Member, peers: make(map[string]*peer),
 	}
+	if s.play == nil {
+		r.mixer.wake = make(chan struct{}, 1)
+		s.play = r.mixer.play
+	}
+	defer r.mixer.close()
 	if !invite.Local() {
 		r.rtc.ICEServers = []webrtc.ICEServer{{URLs: []string{"stun:stun.cloudflare.com:3478", "stun:stun.l.google.com:19302"}}}
 	}
@@ -117,10 +136,12 @@ func (s *Session) Run(parent context.Context, c Config, notify func(State)) erro
 			return err
 		}
 	}
-	r.publish()
-	if c.MicOn {
-		s.ToggleMic()
+	if c.MicOn && !c.Audio.Disabled {
+		if err := r.toggleMic(); err != nil {
+			return errors.New("会议连接异常，请重新加入")
+		}
 	}
+	r.publish()
 	return r.loop()
 }
 
@@ -134,8 +155,9 @@ func (r *room) publish() {
 		state.Others = append(state.Others, Participant{p.Member, !p.Muted && p.meter.active(), p.status()})
 	}
 	slices.SortFunc(state.Others, func(a, b Participant) int { return strings.Compare(a.ID, b.ID) })
-	if state.Warning == "" && len(state.Others) > 0 && audio.Err() != nil {
-		state.Warning = "无法播放声音，请检查系统默认输出设备"
+	r.mixer.update(r.audio)
+	if state.Warning == "" && r.mixer.failed {
+		state.Warning = "扬声器不可用，请在麦克风旁的菜单中重新选择播放设备"
 	}
 	if state.Self != r.last.Self || state.Warning != r.last.Warning || !slices.Equal(state.Others, r.last.Others) {
 		r.last = state
@@ -143,16 +165,39 @@ func (r *room) publish() {
 	}
 }
 
+func (r *room) changeAudio(next Audio) error {
+	prev := r.audio
+	r.audio = next
+	if prev.Speaker != next.Speaker || r.mixer.failed {
+		r.mixer.close()
+	}
+	if prev.Microphone != next.Microphone || next.Disabled {
+		r.warning = ""
+	}
+	if r.mic != nil && (next.Disabled || next.Microphone != prev.Microphone) {
+		r.mic.close()
+		r.mic = nil
+		if next.Disabled {
+			return r.send(message{Type: "mute", Muted: true})
+		}
+		return r.toggleMic()
+	}
+	return nil
+}
+
 func (r *room) toggleMic() error {
+	if r.audio.Disabled {
+		return nil
+	}
 	r.warning = ""
 	if r.mic != nil {
 		r.mic.close()
 		r.mic = nil
 	} else {
-		mic, err := startMic(r.ctx, r.session.backend, r.track)
+		mic, err := startMic(r.ctx, r.session.backend, r.audio.Microphone, r.track)
 		if err != nil {
-			r.warning = "无法打开麦克风，请检查系统权限和默认输入设备，再试一次"
-			return nil
+			r.warning = "无法打开麦克风，请检查系统权限或重新选择输入设备"
+			return r.send(message{Type: "mute", Muted: true})
 		}
 		r.mic = mic
 	}
@@ -233,8 +278,9 @@ func (r *room) loop() error {
 		case <-stopped:
 			err = r.toggleMic()
 			r.warning = "麦克风已断开，请检查后重新打开"
-		case <-r.session.toggle:
-			err = r.toggleMic()
+		case cmd := <-r.session.commands:
+			err = cmd(r)
+		case <-r.mixer.wake:
 		case msg := <-r.outgoing:
 			err = r.send(msg)
 		case msg, ok := <-incoming:

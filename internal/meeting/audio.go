@@ -4,10 +4,10 @@ import (
 	"context"
 	"io"
 	"math"
+	"runtime"
 	"sync/atomic"
 	"time"
 
-	"github.com/egoist/mygo/audio"
 	"github.com/egoist/mygo/plugins/audiocapture"
 	"github.com/pion/opus"
 	"github.com/pion/rtp"
@@ -43,12 +43,15 @@ type microphone struct {
 
 // Capture only while unmuted. One encoder feeds the same local track on all
 // connections, and muting drops the capture handle and the encoder state.
-func startMic(parent context.Context, backend audiocapture.Backend, track *webrtc.TrackLocalStaticSample) (*microphone, error) {
+func startMic(parent context.Context, backend audiocapture.Backend, id string, track *webrtc.TrackLocalStaticSample) (*microphone, error) {
 	encoder, err := opus.NewEncoder(opus.WithApplication(opus.ApplicationVoIP), opus.WithBitrate(48000))
 	if err != nil {
 		return nil, err
 	}
-	rec, err := audiocapture.Open(audiocapture.Options{
+	if backend == nil && id != "" && runtime.GOOS == "linux" {
+		backend = namedCapture{}
+	}
+	rec, err := audiocapture.Open(audiocapture.Options{DeviceID: id,
 		Format: audiocapture.Format{SampleRate: sampleRate, Channels: 1}, HighPass: true,
 		FrameDuration: frameTime, BufferDuration: 6 * frameTime, Backend: backend,
 	})
@@ -96,7 +99,7 @@ func (m *microphone) run(ctx context.Context, enc *opus.Encoder, track *webrtc.T
 	return ctx.Err()
 }
 
-// A speaker supplies real-time PCM to MyGo's mixer. Pace the decoder: a file
+// A speaker supplies real-time PCM to the room mixer. Pace the decoder: a file
 // player normally reads a second ahead, which is inappropriate for calls.
 type speaker struct {
 	ctx      context.Context
@@ -113,11 +116,6 @@ func newSpeaker(ctx context.Context, m *meter) *speaker {
 	d, _ := opus.NewDecoderWithOutput(sampleRate, 1)
 	return &speaker{ctx: ctx, packets: make(chan *rtp.Packet, 8), decoder: d, meter: m, buffer: make(map[uint16]*rtp.Packet)}
 }
-
-func (s *speaker) Channels() int           { return 1 }
-func (s *speaker) SampleRate() int         { return sampleRate }
-func (s *speaker) Len() int64              { return -1 }
-func (s *speaker) SetPosition(int64) error { return nil }
 
 func (s *speaker) receive(track *webrtc.TrackRemote) {
 	defer close(s.packets)
@@ -210,11 +208,4 @@ func (s *speaker) playFrame(dst []float32) int {
 		s.deadline = time.Time{}
 	}
 	return frameSize
-}
-
-func play(ctx context.Context, s *speaker) {
-	player := audio.NewPlayer(s)
-	player.Play()
-	<-ctx.Done()
-	player.Close()
 }
