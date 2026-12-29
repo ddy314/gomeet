@@ -28,7 +28,7 @@ func (r *room) startSound(share *publisher) {
 			r.stopSound()
 			r.videoWarning = "电脑声音共享已停止，仍在共享画面。"
 			if err != nil {
-				r.videoWarning = "无法单独采集其他应用的声音，已保留画面共享。"
+				r.videoWarning = loopback.Hint(err) + "。画面仍在共享。"
 			}
 			return r.announce()
 		})

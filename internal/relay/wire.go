@@ -102,10 +102,11 @@ type stream interface {
 }
 
 type Conn struct {
-	stream stream
-	udp    *quic.Conn
-	tcp    net.Conn
-	once   sync.Once
+	writeMu sync.Mutex // serialize the ordered stream independently of voice datagrams
+	stream  stream
+	udp     *quic.Conn
+	tcp     net.Conn
+	once    sync.Once
 }
 
 // Only fall back before sending the initial request. A slow welcome must
@@ -145,7 +146,7 @@ func (c *Conn) Close() {
 	})
 }
 
-// A connection has one writer. Small protected media packets go in QUIC
+// Small protected media packets go in QUIC
 // datagrams, never waiting on retransmission of earlier voice. Large DTLS
 // handshake flights, control messages and TCP fallback share a framed stream.
 func (c *Conn) Send(m Message) error {
@@ -159,6 +160,8 @@ func (c *Conn) Send(m Message) error {
 	if c.udp != nil && m.Type == "media" && len(b) <= 1100 {
 		return c.udp.SendDatagram(b)
 	}
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
 	if err := c.stream.SetWriteDeadline(time.Now().Add(4 * time.Second)); err != nil {
 		return err
 	}

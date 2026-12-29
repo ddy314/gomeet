@@ -193,7 +193,7 @@ func TestPlayoutTrace(t *testing.T) {
 					}
 					i++
 				}
-				if first != frameTime || peak > maxPlayoutDelay || concealed+holds > 3 {
+				if first != minPlayoutDelay || peak > maxPlayoutDelay || concealed+holds > 3 {
 					t.Fatalf("startup=%v peak=%v skipped=%d holds=%d", first, peak, concealed, holds)
 				}
 				if d == 0 && (concealed+holds != 0 || peak != first) {
@@ -219,7 +219,7 @@ func TestDatagramLossAndRecovery(t *testing.T) {
 			}
 		}
 		add(3) // Duplicate of an already played frame.
-		if s.next != 4 || s.target != frameTime || s.delay != frameTime {
+		if s.next != 4 || s.target != minPlayoutDelay || s.delay != minPlayoutDelay {
 			t.Fatal("loss or duplicate inflated delay")
 		}
 		// Simulate a settled network after a period of late datagrams.
@@ -232,7 +232,7 @@ func TestDatagramLossAndRecovery(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if s.delay != frameTime || s.target != frameTime {
+		if s.delay != minPlayoutDelay || s.target != minPlayoutDelay {
 			t.Fatal("did not release extra delay during quiet", s.delay)
 		}
 	})

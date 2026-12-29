@@ -63,3 +63,150 @@ func TestShareUI(t *testing.T) {
 		t.Fatal(tt.Texts())
 	}
 }
+
+type testWindow struct {
+	full bool
+	left func()
+}
+
+func (w *testWindow) SetFullScreen(full bool) {
+	w.full = full
+	if !full && w.left != nil {
+		w.left()
+	}
+}
+func (w *testWindow) OnLeaveFullScreen(fn func()) func() {
+	w.left = fn
+	return func() { w.left = nil }
+}
+
+func TestScreenFullscreen(t *testing.T) {
+	a := newApp(preferences{Name: "小夏"}, "")
+	win := &testWindow{}
+	a.window = win
+	img := image.NewRGBA(image.Rect(0, 0, 1280, 720))
+	fill := func(r image.Rectangle, c color.RGBA) { draw.Draw(img, r, image.NewUniform(c), image.Point{}, draw.Src) }
+	fill(img.Rect, color.RGBA{30, 115, 210, 255})
+	fill(image.Rect(0, 0, 40, 720), color.RGBA{200, 20, 10, 255})
+	fill(image.Rect(1240, 0, 1280, 720), color.RGBA{0, 220, 90, 255})
+	who := meeting.Participant{Member: meeting.Member{Name: "林溪", ID: "b"}, Status: meeting.Connected, Screen: meeting.NewPicture(img)}
+	state := meeting.State{Self: meeting.Participant{Member: meeting.Member{Name: "小夏", ID: "a"}}, Invite: meeting.Invite{Code: "123456789"}, Others: []meeting.Participant{who}}
+	a.state.Set(&state)
+	a.inCall.Set(true)
+	a.started = time.Now()
+	a.now.Set(a.started)
+	tt := ui.NewTester(a.view, 800, 560)
+	tt.Advance(time.Second)
+	check := func(full bool) {
+		t.Helper()
+		if win.full != full || tt.HasText("离开会议") == full || tt.HasText("林溪 的屏幕") == full {
+			t.Fatalf("wanted full=%v, got native=%v, view=%q", full, win.full, tt.Texts())
+		}
+	}
+	click(t, tt, "全屏")
+	check(true)
+	tt.Resize(1280, 720)
+	tt.Frame()
+	shot(t, tt, "fullscreen-toolbar")
+	// Changing speaker activity must keep both the player and fullscreen.
+	speaking := state
+	speaking.Others = []meeting.Participant{who}
+	speaking.Others[0].Speaking = true
+	a.state.Set(&speaking)
+	tt.Frame()
+	check(true)
+	tt.Advance(3 * time.Second)
+	if tt.HasText("退出全屏") {
+		t.Fatal("toolbar did not hide")
+	}
+	shot(t, tt, "fullscreen")
+	edges := func() bool {
+		image := tt.Image()
+		r, _, _, _ := image.At(5, 5).RGBA()
+		_, g, _, _ := image.At(1275, 715).RGBA()
+		return r > 170*257 && g > 180*257
+	}
+	if !edges() {
+		t.Fatal("share was cropped or padded despite matching aspect ratio")
+	}
+	tt.MoveTo(ui.Point{X: 640, Y: 360})
+	tt.Frame()
+	click(t, tt, "放大")
+	if edges() || !tt.HasText("150%") {
+		t.Fatal("failed to zoom", tt.Texts())
+	}
+	tt.Drag(ui.Point{X: 300, Y: 300}, ui.Point{X: 800, Y: 300})
+	if r, _, _, _ := tt.Image().At(5, 300).RGBA(); r < 170*257 {
+		t.Fatal("drag did not reveal left edge")
+	}
+	click(t, tt, "适应窗口")
+	if !edges() {
+		t.Fatal("reset failed")
+	}
+	tt.Key(0, ui.KeyEscape)
+	check(false)
+	tt.Resize(800, 560)
+	tt.ClickCount(ui.Point{X: 220, Y: 260}, 1)
+	tt.ClickCount(ui.Point{X: 220, Y: 260}, 2)
+	check(true)
+	tt.ClickCount(ui.Point{X: 350, Y: 180}, 1)
+	tt.ClickCount(ui.Point{X: 350, Y: 180}, 2)
+	check(false)
+	tt.Key(0, ui.KeyF11)
+	check(true)
+	click(t, tt, "退出全屏")
+	check(false)
+	tt.Key(0, ui.KeyF11)
+	win.SetFullScreen(false)
+	tt.Frame()
+	check(false)
+	tt.Key(0, ui.KeyF11)
+	check(true)
+	ended := state
+	ended.Others = nil
+	a.state.Set(&ended)
+	tt.Frame()
+	if win.full || win.left != nil || !tt.HasText("等待朋友加入") {
+		t.Fatal("screen ended without restoring window", tt.Texts())
+	}
+	a.state.Set(&state)
+	tt.Frame()
+	tt.Key(0, ui.KeyF11)
+	check(true)
+	a.leave()
+	tt.Frame()
+	if win.full || win.left != nil || !tt.HasText("加入会议") {
+		t.Fatal("leaving did not restore window", tt.Texts())
+	}
+}
+
+type testVideo struct{ yuv *image.YCbCr }
+
+func (p *testVideo) YUV() *image.YCbCr { return p.yuv }
+func (*testVideo) Frame() *image.RGBA  { panic("unexpected RGBA fallback") }
+func (*testVideo) Failed() bool        { return false }
+
+func TestPlayerYUV(t *testing.T) {
+	solid := func(luma byte) *image.YCbCr {
+		im := image.NewYCbCr(image.Rect(0, 0, 320, 180), image.YCbCrSubsampleRatio420)
+		for i := range im.Y {
+			im.Y[i] = luma
+		}
+		for i := range im.Cb {
+			im.Cb[i] = 128
+			im.Cr[i] = 128
+		}
+		return im
+	}
+	src := &testVideo{solid(235)}
+	tt := ui.NewTester(func() { newPlayer(src).show(ui.Contain) }, 320, 180)
+	tt.Advance(time.Second)
+	if r, _, _, _ := tt.Image().At(160, 90).RGBA(); r < 245*257 {
+		t.Fatal("initial YUV was not displayed")
+	}
+	src.yuv = solid(16)
+	tt.Advance(100 * time.Millisecond)
+	if r, _, _, _ := tt.Image().At(160, 90).RGBA(); r > 10*257 {
+		t.Fatal("updated YUV was not displayed")
+	}
+}

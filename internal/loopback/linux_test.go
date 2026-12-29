@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"io"
 	"math"
@@ -89,6 +90,41 @@ func TestRejectUnexpectedLink(t *testing.T) {
 	}, func(int, string) error { return nil })
 	if err == nil || err == io.EOF {
 		t.Fatal("expected monitor link rejection")
+	}
+}
+
+func TestReconfiguredRecorderPorts(t *testing.T) {
+	// WirePlumber replaced the original left input with port 31 while
+	// pw-link was resolving the same name. A second link attempt fails.
+	data := strings.TrimSuffix(graphJSON, "]") + `,
+ {"id":31,"type":"PipeWire:Interface:Port","info":{"props":{"node.id":1,"port.direction":"in","port.name":"left","audio.channel":"FL"}}},
+ {"id":32,"type":"PipeWire:Interface:Link","info":{"props":{"link.output.node":4,"link.output.port":5,"link.input.node":1,"link.input.port":31}}},
+ {"id":33,"type":"PipeWire:Interface:Link","info":{"props":{"link.output.node":4,"link.output.port":6,"link.input.node":1,"link.input.port":31}}}
+]`
+	var snapshot []pwObject
+	if err := json.Unmarshal([]byte(data), &snapshot); err != nil {
+		t.Fatal(err)
+	}
+	snapshot = slices.DeleteFunc(snapshot, func(o pwObject) bool { return o.ID == 2 })
+	for _, tc := range []struct {
+		self   string
+		out    int
+		target string
+		ok     bool
+	}{
+		{"10", 5, "share:left", true},
+		{"10", 5, "share:right", false},
+		{"10", 5, "other:left", false},
+		{"40", 5, "share:left", false},
+		{"10", 6, "share:left", false},
+		{"10", 99, "share:left", true}, // short-lived stream already gone
+	} {
+		if got := linkResolved(snapshot, "share", tc.self, tc.out, tc.target); got != tc.ok {
+			t.Errorf("linkResolved(%+v) = %v", tc, got)
+		}
+	}
+	if linkResolved(nil, "share", "10", 5, "share:left") {
+		t.Fatal("missing snapshot treated as success")
 	}
 }
 

@@ -80,7 +80,7 @@ func (r *room) prepareVideo() error {
 		}
 		t.packetizer = rtp.NewPacketizer(videoMTU, videoPT, 0, &codecs.H264Payloader{}, rtp.NewRandomSequencer(), 90000)
 	}
-	r.vq.start(r.ctx)
+	r.vq.start(r.ctx, r.send, r.conn.Close)
 	return nil
 }
 
@@ -91,14 +91,14 @@ type videoTrack struct {
 	last       time.Time
 }
 
-func (t *videoTrack) send(ctx context.Context, unit []byte) {
+func (t *videoTrack) send(ctx context.Context, q *videoQueue, unit []byte) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	now := time.Now()
 	duration := min(time.Second, max(time.Millisecond, now.Sub(t.last)))
 	t.last = now
 	for _, p := range t.packetizer.Packetize(unit, uint32(duration*90000/time.Second)) {
-		if ctx.Err() != nil {
+		if !q.wait(ctx) {
 			return
 		}
 		_ = t.track.WriteRTP(p)
@@ -185,7 +185,9 @@ func (s *Session) Camera(enabled bool) {
 func (s *Session) Share(src capture.Source, q Quality, sound bool) {
 	s.enqueue(func(r *room) error { return r.startVideo(screen, src, q, sound) })
 }
-func (s *Session) StopShare() { s.enqueue(func(r *room) error { return r.stopVideo(screen) }) }
+func (s *Session) StopShare() {
+	s.enqueue(func(r *room) error { r.videoWarning = ""; return r.stopVideo(screen) })
+}
 
 func (r *room) startVideo(kind int, src capture.Source, q Quality, sound bool) error {
 	if r.sources[kind] != nil {
@@ -306,7 +308,7 @@ outer:
 					if v.kind == camera {
 						v.pic.push(unit)
 					}
-					r.video[v.kind].send(child, unit)
+					r.video[v.kind].send(child, &r.vq, unit)
 				})
 			}(encoderDone)
 		}

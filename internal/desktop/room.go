@@ -23,9 +23,7 @@ func (a *app) roomView() {
 	invite := a.state.Peek().Invite
 	confirm := ui.NewSignal(false)
 	shareOpen := ui.NewSignal(false)
-	focus := ui.NewSignal(false)
 	ui.Dialog(shareOpen, func(panel ui.Element) { a.sharePanel(shareOpen, panel) })
-	ui.Shortcut(0, ui.KeyEscape, func() { focus.Set(false) })
 	copied := ui.NewSignal("")
 	var reset func()
 	copyCode := func() {
@@ -67,74 +65,80 @@ func (a *app) roomView() {
 		}
 		a.leave()
 	}
-	ui.Column().Style(page, s.Background(dark), s.Padding(0, 22), s.TextColor(white)).Children(func() {
-		ui.Row().Style(s.Height(76), s.Gap(14), s.Padding(0, 6)).Children(func() {
-			brand(white)
-			ui.Show(func() bool { return len(a.state.Get().Others) > 0 }, func() {
-				ui.Box().Style(s.Width(1), s.Height(19), s.Margin(0, 6), s.Background(s.Hex("#424b5b")))
-				ui.Text("会议号  " + invite.DisplayCode()).Style(s.TextColor(light))
-			})
-			ui.Spacer()
-			icon(users, 19)
-			ui.Text(func() string { return fmt.Sprintf("%d 人", 1+len(a.state.Get().Others)) })
-			ui.Box().Style(s.Width(1), s.Height(18), s.Background(s.Hex("#424b5b")))
-			ui.Show(func() bool { return !a.general.Get().HideTimer }, func() {
-				ui.Box().Style(s.Width(8), s.Height(8), s.Background(mint), s.Radius(4))
-				ui.Text(a.elapsed).Style(s.FontWeight(s.Medium), s.FontSize(16))
-			})
-			a.settingsButton()
-		})
-		ui.Dynamic(func() {
-			state := a.state.Get()
-			if state.Self.Screen != nil {
-				a.sharingBar(state.Self)
-			}
-			renderStage(state, focus)
-		})
-		ui.Dynamic(func() {
-			state := a.state.Get()
-			warning := state.Warning
-			if warning == "" {
-				warning = a.audioError.Get()
-			}
-			for _, p := range state.Others {
-				if p.Status == meeting.Failed && warning == "" {
-					warning = "语音连接中断，请重新加入会议。"
-				}
-			}
-			if warning != "" {
-				ui.Text(warning).Style(s.Margin(10, 0, 0, 0), s.FontSize(14), s.TextColor(s.Hex("#ffcd91")), s.TextAlign(s.Center))
-			}
-		})
-		ui.Row().Style(s.Height(92), s.Gap(10), s.Justify(s.Center)).Children(func() {
-			micLabel := func() string {
-				if a.audio.Get().Disabled {
-					return "启用电脑音频"
-				}
-				if muted() {
-					return "打开麦克风"
-				}
-				return "静音"
-			}
-			ui.Row().Style(s.Gap(1)).Children(func() {
-				ui.Button("").Label(micLabel).Tooltip("切换麦克风  Ctrl+M").OnClick(toggle).
-					Style(control, s.Width(127), s.Padding(0, 4, 0, 10), s.Radius(24, 0, 0, 24), s.When(muted, s.TextColor(s.Hex("#ffaeb0")))).Children(func() {
-					ui.Show(muted, func() { icon(micOff, 20) }, func() { icon(mic, 20) })
-					ui.Text(micLabel)
+	a.withScreen(func(screen *screenView) {
+		ui.Column().Style(page, s.Background(dark), s.Padding(0, 22), s.TextColor(white)).Children(func() {
+			ui.Row().Style(s.Height(76), s.Gap(14), s.Padding(0, 6)).Children(func() {
+				brand(white)
+				ui.Show(func() bool { return len(a.state.Get().Others) > 0 }, func() {
+					ui.Box().Style(s.Width(1), s.Height(19), s.Margin(0, 6), s.Background(s.Hex("#424b5b")))
+					ui.Text("会议号  " + invite.DisplayCode()).Style(s.TextColor(light))
 				})
-				a.deviceMenu(control)
+				ui.Spacer()
+				icon(users, 19)
+				ui.Text(func() string { return fmt.Sprintf("%d 人", 1+len(a.state.Get().Others)) })
+				ui.Box().Style(s.Width(1), s.Height(18), s.Background(s.Hex("#424b5b")))
+				ui.Show(func() bool { return !a.general.Get().HideTimer }, func() {
+					ui.Box().Style(s.Width(8), s.Height(8), s.Background(mint), s.Radius(4))
+					ui.Text(a.elapsed).Style(s.FontWeight(s.Medium), s.FontSize(16))
+				})
+				a.settingsButton()
 			})
-			a.videoControls(shareOpen)
-			ui.Button("").Label("复制会议号").Style(control, s.Width(138), s.Padding(0, 8)).OnClick(copyCode).Children(func() {
-				icon(copyIcon, 19)
-				ui.Text(func() string {
-					if copied.Get() != "" {
-						return copied.Get()
+			ui.Dynamic(func() {
+				state := a.state.Get()
+				if state.Self.Screen != nil {
+					a.sharingBar(state.Self)
+				}
+			})
+			if screen == nil {
+				ui.Dynamic(func() { renderStage(a.state.Get()) })
+			} else {
+				a.sharedStage(screen)
+			}
+			ui.Dynamic(func() {
+				state := a.state.Get()
+				warning := state.Warning
+				if warning == "" {
+					warning = a.audioError.Get()
+				}
+				for _, p := range state.Others {
+					if p.Status == meeting.Failed && warning == "" {
+						warning = "语音连接中断，请重新加入会议。"
 					}
-					return "复制会议号"
-				})
+				}
+				if warning != "" {
+					ui.Text(warning).Style(s.Margin(10, 0, 0, 0), s.FontSize(14), s.TextColor(s.Hex("#ffcd91")), s.TextAlign(s.Center))
+				}
 			})
-			action("离开会议", hangup, s.Of(leaveStyle, s.Padding(0, 16)), exit)
+			ui.Row().Style(s.Height(92), s.Gap(10), s.Justify(s.Center)).Children(func() {
+				micLabel := func() string {
+					if a.audio.Get().Disabled {
+						return "启用电脑音频"
+					}
+					if muted() {
+						return "打开麦克风"
+					}
+					return "静音"
+				}
+				ui.Row().Style(s.Gap(1)).Children(func() {
+					ui.Button("").Label(micLabel).Tooltip("切换麦克风  Ctrl+M").OnClick(toggle).
+						Style(control, s.Width(127), s.Padding(0, 4, 0, 10), s.Radius(24, 0, 0, 24), s.When(muted, s.TextColor(s.Hex("#ffaeb0")))).Children(func() {
+						ui.Show(muted, func() { icon(micOff, 20) }, func() { icon(mic, 20) })
+						ui.Text(micLabel)
+					})
+					a.deviceMenu(control)
+				})
+				a.videoControls(shareOpen)
+				ui.Button("").Label("复制会议号").Style(control, s.Width(138), s.Padding(0, 8)).OnClick(copyCode).Children(func() {
+					icon(copyIcon, 19)
+					ui.Text(func() string {
+						if copied.Get() != "" {
+							return copied.Get()
+						}
+						return "复制会议号"
+					})
+				})
+				action("离开会议", hangup, s.Of(leaveStyle, s.Padding(0, 16)), exit)
+			})
 		})
 	})
 	ui.Dialog(confirm, func(panel ui.Element) {
@@ -166,7 +170,7 @@ func participant(member meeting.Participant, index int) {
 	ui.Box().Style(s.MinHeight(0), s.MinWidth(0), s.Radius(18), s.Background(tile), s.BorderWidth(2), s.BorderColor(border),
 		s.Align(s.Center), s.Justify(s.Center)).Children(func() {
 		if member.Camera != nil {
-			videoView(member.Camera, false)
+			newPlayer(member.Camera).show(ui.Cover)
 		} else {
 			avatar(member, index)
 		}

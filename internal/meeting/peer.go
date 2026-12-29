@@ -35,6 +35,8 @@ type peer struct {
 	link         *roomLink
 	cancel       context.CancelFunc
 	meter        meter
+	lastDecoded  atomic.Int64
+	unmutedAt    time.Time
 	pending      []webrtc.ICECandidateInit
 	offerer      bool
 	joined       time.Time
@@ -61,7 +63,7 @@ func (r *room) add(m Member, offerer bool) error {
 	}
 	ctx, cancel := context.WithCancel(r.ctx)
 	var soundID atomic.Uint32
-	link := newRoomLink(offerer, r.packetWriter(ctx, m.ID, &soundID))
+	link := newRoomLink(offerer, r.packetWriter(ctx, m.ID, &soundID, !r.me.TCP || !m.TCP))
 	var settings webrtc.SettingEngine
 	settings.SetICEUDPMux(link)
 	settings.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})
@@ -118,6 +120,7 @@ func (r *room) add(m Member, offerer bool) error {
 			}
 		}
 		s := newSpeaker(ctx, &p.meter, ordered)
+		s.lastDecoded = &p.lastDecoded
 		go s.receive(t)
 		r.session.play(ctx, s)
 	})
@@ -248,4 +251,17 @@ func (p *peer) status() string {
 		return Failed
 	}
 	return "连接中"
+}
+
+// Digital silence still decodes. A missing frame clock is independent of
+// the speech meter and should never be confused with a quiet participant.
+func (p *peer) audioStalled(now time.Time, connected bool) bool {
+	if !connected || p.Muted {
+		p.unmutedAt = time.Time{}
+		return false
+	}
+	if p.unmutedAt.IsZero() {
+		p.unmutedAt = now
+	}
+	return now.Sub(p.unmutedAt) > 4*time.Second && now.UnixMilli()-p.lastDecoded.Load() > 4000
 }

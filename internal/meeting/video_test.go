@@ -161,9 +161,9 @@ func waitFrame(t *testing.T, pic *Picture, cam bool) {
 		if pic.Failed() {
 			t.Fatal("decoder failed")
 		}
-		if f := pic.Frame(); f != nil {
+		if f := pic.YUV(); f != nil {
 			// Sample below the moving white stripe at every negotiated resolution.
-			pixel := f.RGBAAt(f.Rect.Dx()/2, 7*f.Rect.Dy()/8)
+			pixel := color.RGBAModel.Convert(f.At(f.Rect.Dx()/2, 7*f.Rect.Dy()/8)).(color.RGBA)
 			if cam && pixel.B > 170 && pixel.R < 70 || !cam && pixel.R > 170 && pixel.B < 70 {
 				return
 			}
@@ -176,13 +176,13 @@ func waitFrame(t *testing.T, pic *Picture, cam bool) {
 func measureFrames(t *testing.T, pic *Picture, size image.Point) {
 	t.Helper()
 	start := time.Now()
-	last := pic.Frame()
+	last := pic.YUV()
 	if last.Rect.Size() != size {
 		t.Fatalf("wrong resolution %v", last.Rect)
 	}
 	n := 0
 	for time.Since(start) < 3*time.Second {
-		if img := pic.Frame(); img != last {
+		if img := pic.YUV(); img != last {
 			last = img
 			n++
 		}
@@ -261,4 +261,52 @@ func TestComputerPlayoutLifetime(t *testing.T) {
 		t.Fatal("stale decoder reused")
 	}
 	p.setComputer(false)
+}
+
+// Match a 16:10 Wayland display. Only generated frames and microphone
+// tones are used. Verify both voice directions while screen video is busy.
+func TestLiveScreenAndSpeech(t *testing.T) {
+	endpoint := liveEndpoint(t)
+	if !vcodec.Available() {
+		t.Skip("requires FFmpeg")
+	}
+	a := start(t, Config{Create: true, Server: endpoint, Name: "A", MicOn: true}, 450, 900, func(s *Session) {
+		s.capture = func(ctx context.Context, _ capture.Source, fps int, emit func(*image.RGBA)) error {
+			paintFrames(ctx, fps, image.Pt(3200, 2000), false, emit)
+			return ctx.Err()
+		}
+		s.encode = func(ctx context.Context, o vcodec.Options, frames <-chan *image.RGBA, emit func([]byte)) error {
+			o.Encoder = "libx264"
+			return vcodec.Encode(ctx, o, frames, emit)
+		}
+	})
+	defer a.stop(t)
+	first := a.wait(t, func(s State) bool { return !s.Self.Muted })
+	b := start(t, Config{Input: first.Invite.Code, Server: endpoint, Name: "B", MicOn: true}, 900, 450)
+	defer b.stop(t)
+	a.waitAudio(t)
+	b.waitAudio(t)
+	a.Share(capture.Source{}, HighDetail, false)
+	received := b.wait(t, func(s State) bool { return len(s.Others) == 1 && s.Others[0].Screen != nil })
+	pic := received.Others[0].Screen
+	waitFrame(t, pic, false)
+	last := pic.YUV()
+	if last.Rect.Size() != image.Pt(2304, 1440) {
+		t.Fatalf("unexpected desktop size %v", last.Rect)
+	}
+	const duration = 6 * time.Second
+	aa, bb := a.heard.Load(), b.heard.Load()
+	n := 0
+	for start := time.Now(); time.Since(start) < duration; {
+		if img := pic.YUV(); img != last {
+			n++
+			last = img
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	heardA, heardB := a.heard.Load()-aa, b.heard.Load()-bb
+	t.Logf("screen %v: %d new decoded frames over %v; matching 20 ms voice frames A=%d, B=%d (target %d each)", last.Rect.Size(), n, duration, heardA, heardB, duration/frameTime)
+	if n < 30 || min(heardA, heardB) < int64(duration/frameTime)*9/10 {
+		t.Fatal("interrupted media")
+	}
 }

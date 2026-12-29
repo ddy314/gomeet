@@ -81,6 +81,7 @@ func Run() {
 			Title: "GoMeet", Width: 1056, Height: 664, MinWidth: 800, MinHeight: 560,
 			UseContentSize: true, BackgroundColor: "#131821", Content: ui.View(a.view),
 		})
+		a.window = win
 		var buf bytes.Buffer
 		if png.Encode(&buf, logo.Image(128, 128, color.White)) == nil {
 			_ = win.SetIcon(buf.Bytes())
@@ -93,6 +94,7 @@ func Run() {
 }
 
 type app struct {
+	window               screenWindow
 	endpoint             relay.Endpoint
 	levels               meeting.Levels
 	audio                *ui.Signal[meeting.Audio]

@@ -213,8 +213,16 @@ type mixer struct {
 	lastRender atomic.Int64
 	mu         sync.Mutex
 	feeds      map[*speaker]*audiocapture.RingBuffer
+
+	// Owned by the room loop. A pending open or close must not block
+	// the room, and only one device worker may run at a time.
+	open       func(ma.DeviceType, string, ma.DeviceCallbacks) (func(), error)
 	stop       func()
+	deviceDone chan struct{}
+	started    time.Time
 	failed     bool
+	retryAt    time.Time
+	backoff    time.Duration
 }
 
 func (m *mixer) play(_ context.Context, s *speaker) {
@@ -230,6 +238,7 @@ func (m *mixer) play(_ context.Context, s *speaker) {
 	}
 	defer func() { m.mu.Lock(); delete(m.feeds, s); m.mu.Unlock() }()
 	var buf [frameSize]float32
+	var last time.Time
 	for {
 		n, err := s.Read(buf[:])
 		if err != nil {
@@ -237,18 +246,41 @@ func (m *mixer) play(_ context.Context, s *speaker) {
 		}
 		m.mu.Lock()
 		if !m.blocked {
-			m.feeds[s].Write(buf[:n])
+			now := time.Now()
+			queuePlayback(m.feeds[s], buf[:n], now.Sub(last) >= 2*frameTime)
+			last = now
 		}
 		m.mu.Unlock()
 	}
 }
 
+// Decoding delivers 20 ms frames. The device requests 10 ms at a time
+// and can request consecutive periods in a burst. Leave one period of
+// slack on startup or after a pause. Do not insert gaps merely because
+// a callback finished the previous frame just before the next arrived.
+func queuePlayback(feed *audiocapture.RingBuffer, pcm []float32, prime bool) {
+	if prime && feed.Available() == 0 {
+		var silence [frameSize / 2]float32
+		feed.Write(silence[:])
+	}
+	feed.Write(pcm)
+}
+
 func (m *mixer) render(_ *ma.Device, out, _ []byte, _ uint32) {
-	m.lastRender.Store(time.Now().UnixMilli())
+	if m.lastRender.Swap(time.Now().UnixMilli()) == 0 {
+		select {
+		case m.wake <- struct{}{}:
+		default:
+		}
+	}
 	var buf, mix [frameSize]float32
 	volume := m.output.factor()
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.blocked {
+		clear(out)
+		return
+	}
 	for len(out) >= 4 {
 		n := min(len(out)/4, frameSize)
 		clear(mix[:n])
@@ -265,23 +297,85 @@ func (m *mixer) render(_ *ma.Device, out, _ []byte, _ uint32) {
 	}
 }
 
-// Only the room loop owns the device handle. Never stop a device with the
-// callback lock held, as Uninit may wait for an in-flight render.
+// Device setup and teardown may wait on an unresponsive audio server.
+// Cancellation immediately disconnects old callbacks from the live mixer.
+func (m *mixer) startOutput(id string) {
+	open := m.open
+	if open == nil {
+		open = openDevice
+	}
+	quit, done := make(chan struct{}), make(chan struct{})
+	m.stop = func() { close(quit) }
+	m.deviceDone = done
+	m.started = time.Now()
+	m.lastRender.Store(0)
+	go func() {
+		defer func() {
+			close(done)
+			select {
+			case m.wake <- struct{}{}:
+			default:
+			}
+		}()
+		stop, err := open(ma.DeviceTypePlayback, id, ma.DeviceCallbacks{Data: func(d *ma.Device, out, in []byte, frames uint32) {
+			select {
+			case <-quit:
+				clear(out)
+			default:
+				m.render(d, out, in, frames)
+			}
+		}})
+		if err == nil {
+			<-quit
+			stop()
+		}
+	}()
+}
+
 func (m *mixer) close() {
 	if m.stop != nil {
 		m.stop()
 		m.stop = nil
 	}
 	m.failed = false
+	m.backoff = 0
+	m.retryAt = time.Time{}
 }
 
 func (m *mixer) update(audio Audio) {
-	if m.stop != nil && time.Now().UnixMilli()-m.lastRender.Load() > 3000 {
-		m.close()
-		m.failed = true
-	}
 	m.mu.Lock()
 	active := len(m.feeds) > 0 && !audio.Disabled
+	m.mu.Unlock()
+
+	if !active {
+		m.close()
+	} else {
+		now := time.Now()
+		select {
+		case <-m.deviceDone:
+			m.deviceDone = nil
+		default:
+		}
+		if m.stop != nil {
+			last := m.lastRender.Load()
+			if m.deviceDone == nil || (now.Sub(m.started) > 3*time.Second && now.UnixMilli()-last > 3000) {
+				// Open failed, or an existing device stopped requesting audio.
+				m.stop()
+				m.stop = nil
+				m.failed = true
+				m.backoff = min(8*time.Second, max(time.Second, 2*m.backoff))
+				m.retryAt = now.Add(m.backoff)
+			} else if last != 0 {
+				m.failed = false
+				m.backoff = 0
+			}
+		}
+		if m.stop == nil && m.deviceDone == nil && !now.Before(m.retryAt) {
+			m.startOutput(audio.Speaker)
+		}
+	}
+
+	m.mu.Lock()
 	m.blocked = audio.Disabled || m.failed
 	if m.blocked {
 		for _, stream := range m.feeds {
@@ -289,14 +383,4 @@ func (m *mixer) update(audio Audio) {
 		}
 	}
 	m.mu.Unlock()
-	if !active {
-		m.close()
-		return
-	}
-	if m.stop == nil && !m.failed {
-		var err error
-		m.lastRender.Store(time.Now().UnixMilli())
-		m.stop, err = openDevice(ma.DeviceTypePlayback, audio.Speaker, ma.DeviceCallbacks{Data: m.render})
-		m.failed = err != nil
-	}
 }

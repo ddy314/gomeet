@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -26,7 +25,7 @@ func Stream(parent context.Context, emit func([]float32)) error {
 	}
 	for _, tool := range []string{"pw-record", "pw-dump", "pw-link"} {
 		if _, err := exec.LookPath(tool); err != nil {
-			return fmt.Errorf("共享电脑声音需要 PipeWire 工具 %s", tool)
+			return hint("共享电脑音频需要安装 " + tool)
 		}
 	}
 	ctx, cancel := context.WithCancelCause(parent)
@@ -47,54 +46,55 @@ func Stream(parent context.Context, emit func([]float32)) error {
 	}
 	if err := dump.Start(); err != nil {
 		pcm.Close()
-		return fmt.Errorf("无法监听 PipeWire 播放流：%w", err)
+		return hint("无法监听 PipeWire 播放流，请检查音频服务")
 	}
 	if err := record.Start(); err != nil {
 		cancel(err)
 		dump.Wait()
-		return fmt.Errorf("无法启动电脑声音共享：%w", err)
+		return hint("无法启动 pw-record，请检查 PipeWire 服务")
 	}
 
 	var enabled atomic.Bool
 	exited := make(chan struct{})
 	go func() {
 		defer close(exited)
-		err := readPCM(pcm, func(buf []float32) {
+		_ = readPCM(pcm, func(buf []float32) {
 			if enabled.Load() && ctx.Err() == nil {
 				emit(buf)
 			}
 		})
-		cancel(fmt.Errorf("电脑声音采集已停止：%w", err))
+		cancel(hint("PipeWire 音频采集已中断，请重新开启共享声音"))
 	}()
 	timeout := time.AfterFunc(5*time.Second, func() {
-		cancel(errors.New("无法建立 PipeWire 共享输入端口"))
+		cancel(hint("PipeWire 共享端口初始化超时，请重新开启共享声音"))
 	})
-	err = watchGraph(events, name, strconv.Itoa(os.Getpid()), func(ready, active bool) {
+	self := strconv.Itoa(os.Getpid())
+	err = watchGraph(events, name, self, func(ready, active bool) {
 		if ready {
 			timeout.Stop()
 		}
 		enabled.Store(active)
 	}, func(out int, target string) error {
-		port := strconv.Itoa(out)
-		err := exec.CommandContext(ctx, "pw-link", "--passive", port, target).Run()
+		err := exec.CommandContext(ctx, "pw-link", "--passive", strconv.Itoa(out), target).Run()
 		if err != nil && ctx.Err() == nil {
-			// A short-lived application may already have closed its port.
-			// Only ignore the failure if PipeWire confirms it disappeared.
-			data, queryErr := exec.CommandContext(ctx, "pw-dump", "-N", port).Output()
-			var objects []pwObject
-			if queryErr == nil && (len(data) == 0 || json.Unmarshal(data, &objects) == nil) {
-				for _, o := range objects {
-					if o.ID == out && o.Type == "PipeWire:Interface:Port" {
-						return err
-					}
-				}
+			// WirePlumber can rebuild the recorder ports while pw-link resolves
+			// their names, before pw-dump -m reports the new IDs. Verify the
+			// current graph instead of relying on localized "File exists" text.
+			data, queryErr := exec.CommandContext(ctx, "pw-dump", "-N").Output()
+			var snapshot []pwObject
+			if queryErr == nil && json.Unmarshal(data, &snapshot) == nil &&
+				linkResolved(snapshot, name, self, out, target) {
 				return nil
 			}
 		}
 		return err
 	})
 	timeout.Stop()
-	cancel(fmt.Errorf("PipeWire 播放流监听已停止：%w", err))
+	if _, ok := err.(hint); ok {
+		cancel(err)
+	} else {
+		cancel(hint("PipeWire 播放流监听已中断，请检查音频服务"))
+	}
 	<-exited
 	record.Wait()
 	dump.Wait()

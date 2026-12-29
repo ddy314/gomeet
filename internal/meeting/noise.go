@@ -15,6 +15,7 @@ var noiseCeiling = [noiseSplits + 1]float32{.012, .008, .005, .0035, .0025, .002
 type noiseReducer struct {
 	history [2 * noiseDelay]float32
 	bands   [noiseSplits + 1]noiseBand
+	voice   float32
 }
 
 func (r *noiseReducer) apply(pcm *[frameSize]float32) {
@@ -30,13 +31,17 @@ func (r *noiseReducer) apply(pcm *[frameSize]float32) {
 	// to the delayed waveform exactly at unity gain.
 	low := work[:]
 	var detail [frameSize]float32
-	voiced := false
+	voice := float32(0)
 	for band := range noiseSplits {
 		step := 1 << band
 		margin := (len(low)-frameSize)/2 - step
 		copy(detail[:], low[margin+step:])
 		if band == 3 {
-			voiced = periodicVoice(&detail)
+			// Smooth pitch confidence across frames. A binary pitch
+			// decision pumps the gain when weak speech is near threshold.
+			confidence := periodicVoice(&detail)
+			r.voice += .32 * (confidence - r.voice)
+			voice = r.voice
 		}
 		for i := range len(low) - 2*step {
 			low[i] = (low[i] + 2*low[i+step] + low[i+2*step]) * .25
@@ -45,9 +50,9 @@ func (r *noiseReducer) apply(pcm *[frameSize]float32) {
 		for i := range detail {
 			detail[i] -= low[margin+i]
 		}
-		r.bands[band].mix(pcm, detail[:], noiseCeiling[band], voiced)
+		r.bands[band].mix(pcm, detail[:], noiseCeiling[band], voice)
 	}
-	r.bands[noiseSplits].mix(pcm, low, noiseCeiling[noiseSplits], voiced)
+	r.bands[noiseSplits].mix(pcm, low, noiseCeiling[noiseSplits], voice)
 	for i, x := range pcm {
 		pcm[i] = min(1, max(-1, x))
 	}
@@ -59,7 +64,7 @@ type noiseBand struct {
 	frames                      int
 }
 
-func (b *noiseBand) mix(dst *[frameSize]float32, band []float32, ceiling float32, voiced bool) {
+func (b *noiseBand) mix(dst *[frameSize]float32, band []float32, ceiling, voice float32) {
 	var power float32
 	for _, x := range band {
 		power += x * x
@@ -92,9 +97,7 @@ func (b *noiseBand) mix(dst *[frameSize]float32, band []float32, ceiling float32
 	// muting a band. Open over 1 ms to preserve consonants, and ease
 	// back into attenuation over several frames between syllables.
 	target := max(.2, 1-1.25*b.floor/(power+1e-12))
-	if voiced {
-		target = max(.85, target)
-	}
+	target = max(.2+.65*voice, target)
 	ramp := sampleRate / 1000
 	if target < b.gain {
 		target = b.gain + .25*(target-b.gain)
@@ -109,7 +112,8 @@ func (b *noiseBand) mix(dst *[frameSize]float32, band []float32, ceiling float32
 
 // Search the already low-passed signal for a repeating pitch at 80–380 Hz.
 // A first difference reduces the influence of low-frequency fan rumble.
-func periodicVoice(low *[frameSize]float32) bool {
+func periodicVoice(low *[frameSize]float32) float32 {
+	var peak float32
 	const stride = 6
 	var diff [frameSize/stride - 1]float32
 	for i := range diff {
@@ -122,9 +126,9 @@ func periodicVoice(low *[frameSize]float32) bool {
 			cross += x * y
 			power += x*x + y*y
 		}
-		if 2*cross > .72*power {
-			return true
+		if power > 0 {
+			peak = max(peak, 2*cross/power)
 		}
 	}
-	return false
+	return min(1, max(0, (peak-.4)/.32))
 }

@@ -26,6 +26,7 @@ const (
 	// This is a ceiling on the backlog, not the initial playout delay.
 	streamFrames    = 28
 	datagramFrames  = 8
+	minPlayoutDelay = 2 * frameTime // wait for one redundant copy plus scheduling jitter
 	maxPlayoutDelay = 4 * frameTime
 )
 
@@ -97,20 +98,44 @@ func (m *microphone) processInput(pcm *[frameSize]float32) {
 
 func (m *microphone) close() {
 	m.stop()
-	m.rec.Close()
+	// A broken backend can block in Close. Stop transmission first and
+	// give a healthy device time to release before reopening it.
+	closed := make(chan struct{})
+	go func() {
+		m.rec.Close()
+		close(closed)
+	}()
 	<-m.done
+	select {
+	case <-closed:
+	case <-time.After(250 * time.Millisecond):
+	}
 }
 
 func (m *microphone) run(ctx context.Context, enc *opus.Encoder, track *webrtc.TrackLocalStaticSample) error {
 	var pcm [frameSize]float32
 	var encoded [1276]byte
 	var rate voiceRate
+	// Silence still delivers samples. Only a stalled recorder should
+	// trigger the same recovery path as a stalled named PulseAudio source.
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	const stall = 3 * time.Second
+	watch := time.AfterFunc(stall, func() { cancel(io.ErrNoProgress) })
+	defer watch.Stop()
 	for ctx.Err() == nil {
 		for pos := 0; pos < frameSize; {
 			n, err := m.rec.ReadFloat32(ctx, pcm[pos:])
+			if ctx.Err() != nil {
+				return context.Cause(ctx)
+			}
 			if err != nil {
 				return err
 			}
+			if n == 0 {
+				return io.ErrNoProgress
+			}
+			watch.Reset(stall)
 			pos += n
 		}
 		m.processInput(&pcm)
@@ -123,12 +148,12 @@ func (m *microphone) run(ctx context.Context, enc *opus.Encoder, track *webrtc.T
 			return err
 		}
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return context.Cause(ctx)
 		}
 		// Pion keeps sending to healthy peers when one connection fails.
 		_ = track.WriteSample(media.Sample{Data: encoded[:n], Duration: frameTime})
 	}
-	return ctx.Err()
+	return context.Cause(ctx)
 }
 
 // Reduce the encoder budget only after 200 ms of near-silence. Keep the
@@ -157,14 +182,15 @@ func (r *voiceRate) update(enc *opus.Encoder, pcm []float32) error {
 // A speaker supplies real-time PCM to the room mixer. Pace the decoder: a file
 // player normally reads a second ahead, which is inappropriate for calls.
 type speaker struct {
-	ctx      context.Context
-	packets  chan *rtp.Packet
-	decoder  opus.Decoder
-	meter    *meter
-	buffer   map[uint16]*rtp.Packet
-	next     uint16
-	deadline time.Time
-	lost     int
+	ctx         context.Context
+	packets     chan *rtp.Packet
+	lastDecoded *atomic.Int64
+	decoder     opus.Decoder
+	meter       *meter
+	buffer      map[uint16]*rtp.Packet
+	next        uint16
+	deadline    time.Time
+	lost        int
 
 	// All playout state belongs to the decoder goroutine.
 	timer         *time.Timer
@@ -232,10 +258,7 @@ func (s *speaker) queue(p *rtp.Packet) {
 	if s.deadline.IsZero() || reset {
 		clear(s.buffer)
 		s.next = p.SequenceNumber
-		s.delay = frameTime
-		if s.ordered {
-			s.delay = 2 * frameTime
-		}
+		s.delay = minPlayoutDelay
 		s.target = s.delay
 		s.missedAt = time.Time{}
 		s.deadline = now.Add(s.delay)
@@ -306,6 +329,23 @@ func (s *speaker) Read(dst []float32) (int, error) {
 				s.timer.Reset(time.Until(s.deadline))
 			}
 		case <-s.timer.C:
+			// A CPU hitch can make the timer and a batch of packets ready
+			// together. Consume the bounded backlog before declaring loss.
+			due := s.deadline
+			for range len(s.packets) {
+				select {
+				case p, ok := <-s.packets:
+					if !ok {
+						return 0, io.EOF
+					}
+					s.queue(p)
+				default:
+				}
+			}
+			if !s.deadline.Equal(due) && time.Now().Before(s.deadline) {
+				s.timer.Reset(time.Until(s.deadline))
+				continue
+			}
 			return s.playFrame(dst[:frameSize]), nil
 		}
 	}
@@ -334,12 +374,15 @@ func (s *speaker) playFrame(dst []float32) int {
 	if p != nil {
 		if n, err := s.decoder.DecodeToFloat32(p.Payload, dst); err == nil && n == frameSize {
 			s.lost = 0
+			if s.lastDecoded != nil {
+				s.lastDecoded.Store(now.UnixMilli())
+			}
 			s.meter.observe(dst)
 			// Once arrivals have settled, recover latency gradually during
 			// quiet passages. Shorten the PCM and its schedule together.
 			excess := len(s.buffer) >= 4
 			if !s.ordered {
-				excess = len(s.buffer) > 0 && s.delay > frameTime
+				excess = len(s.buffer) > 0 && s.delay > minPlayoutDelay
 			}
 			if excess && now.After(s.trimAfter) && quiet(dst) {
 				if !s.ordered {

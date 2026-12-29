@@ -1,6 +1,7 @@
 package meeting
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"sync"
@@ -55,10 +56,20 @@ func (b *bundler) flush(send func([]byte)) {
 	b.buf = nil
 }
 
-// All packets inside a bundle are still authenticated by SRTP.
+// Skip only byte-identical repeats. SRTP still authenticates each new packet.
+func (l *roomLink) writeIncoming(packet []byte) {
+	audio := audioRTP(packet)
+	if audio && bytes.Equal(l.lastAudio, packet) {
+		return
+	}
+	if _, err := l.incoming.Write(packet, nil); err == nil && audio {
+		l.lastAudio = append(l.lastAudio[:0], packet...)
+	}
+}
+
 func (l *roomLink) deliver(packet []byte) {
 	if len(packet) < len(bundleHeader) || string(packet[:len(bundleHeader)]) != bundleHeader {
-		_, _ = l.incoming.Write(packet, nil)
+		l.writeIncoming(packet)
 		return
 	}
 	packet = packet[len(bundleHeader):]
@@ -68,20 +79,28 @@ func (l *roomLink) deliver(packet []byte) {
 		if size < 12 || size > len(packet) {
 			return
 		}
-		_, _ = l.incoming.Write(packet[:size], nil)
+		l.writeIncoming(packet[:size])
 		packet = packet[size:]
 	}
 }
 
+// Keep potentially blocking video writes out of the room loop. The
+// dedicated writer shares the ordered stream with control, but never
+// takes the datagram path used by speech.
+type videoMessage struct {
+	message
+	peer context.Context
+}
+
 type videoQueue struct {
-	pending chan message
-	ready   chan message
+	pending chan videoMessage
+	space   chan struct{}
 	pace    *rate.Limiter
 }
 
-func (q *videoQueue) start(ctx context.Context) {
-	q.pending = make(chan message, 36)
-	q.ready = make(chan message)
+func (q *videoQueue) start(ctx context.Context, send func(message) error, fail func()) {
+	q.pending = make(chan videoMessage, 36)
+	q.space = make(chan struct{}, 1)
 	q.pace = rate.NewLimiter(260, 18)
 	go func() {
 		for {
@@ -89,12 +108,18 @@ func (q *videoQueue) start(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case m := <-q.pending:
+				select {
+				case q.space <- struct{}{}:
+				default:
+				}
 				if q.pace.Wait(ctx) != nil {
 					return
 				}
-				select {
-				case q.ready <- m:
-				case <-ctx.Done():
+				if m.peer.Err() != nil {
+					continue
+				}
+				if send(m.message) != nil {
+					fail()
 					return
 				}
 			}
@@ -102,50 +127,65 @@ func (q *videoQueue) start(ctx context.Context) {
 	}()
 }
 
+// Reserve room for one packet from each of the two video publishers
+// across all peers. Wait *before* entering Pion, never in its SRTP writer.
+func (q *videoQueue) wait(ctx context.Context) bool {
+	for len(q.pending) > cap(q.pending)-2*(MaxMembers-1) {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-q.space:
+		}
+	}
+	return ctx.Err() == nil
+}
+
 type queuedMedia struct {
 	message
+	micEpoch        uint64
 	soundGeneration uint32 // zero for voice, ICE and other control packets
 }
 
 func (m queuedMedia) current(r *room) bool {
+	if m.micEpoch != 0 && m.micEpoch != r.micEpoch.Load() {
+		return false
+	}
 	return m.soundGeneration == 0 || (r.soundSharing && m.soundGeneration == r.soundGeneration.Load())
 }
 
-func (r *room) packetWriter(ctx context.Context, id string, soundID *atomic.Uint32) func([]byte) {
+func (r *room) packetWriter(ctx context.Context, id string, soundID *atomic.Uint32, unreliable bool) func([]byte) {
 	var pack bundler
 	var sound soundBundle
+	var repair speechRepair
 	return func(packet []byte) {
 		if len(packet) >= 12 && packet[0]>>6 == 2 && packet[1]&127 == videoPT {
 			pack.add(packet, packet[1]&128 != 0, func(b []byte) {
-				// Backpressure stops the encoder from reading stale pixels.
-				// A slow or departing peer must never lock Pion teardown.
-				msg := message{Type: "media", To: id, Packet: b}
+				msg := videoMessage{message{Type: "media", To: id, Packet: b}, ctx}
 				select {
 				case r.vq.pending <- msg:
-					return
-				default:
-				}
-				// Never hold Pion track locks across a stalled connection.
-				timer := time.NewTimer(80 * time.Millisecond)
-				defer timer.Stop()
-				select {
-				case r.vq.pending <- msg:
-				case <-ctx.Done():
-				case <-timer.C:
+				default: // never delay audio when the transport is congested
 				}
 			})
 			return
 		}
 		var generation uint32
-		if len(packet) >= 12 && packet[0]>>6 == 2 && packet[1]&127 == 111 && binary.BigEndian.Uint32(packet[8:]) == soundID.Load() {
-			generation = r.soundGeneration.Load()
-			packet = sound.add(packet, r.soundBatch.Load(), generation)
-			if len(packet) == 0 {
-				return
+		var epoch uint64
+		if audioRTP(packet) {
+			if binary.BigEndian.Uint32(packet[8:]) == soundID.Load() {
+				generation = r.soundGeneration.Load()
+				packet = sound.add(packet, r.soundBatch.Load(), generation)
+				if len(packet) == 0 {
+					return
+				}
+			} else {
+				epoch = r.micEpoch.Load()
+				if unreliable {
+					packet = repair.wrap(packet, epoch, time.Now())
+				}
 			}
 		}
 		select {
-		case r.media <- queuedMedia{message: message{Type: "media", To: id, Packet: append([]byte(nil), packet...)}, soundGeneration: generation}:
+		case r.media <- queuedMedia{message: message{Type: "media", To: id, Packet: append([]byte(nil), packet...)}, soundGeneration: generation, micEpoch: epoch}:
 		default:
 		}
 	}

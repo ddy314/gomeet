@@ -147,10 +147,13 @@ func (o Options) outputArgs(camera bool) []string {
 	if o.Encoder != "libx264" {
 		format = "nv12"
 	}
-	scale := fmt.Sprintf("scale=%d:%d:flags=fast_bilinear:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=%d:%d:(ow-iw)/2:(oh-ih)/2,setsar=1,format=%s", o.Width, o.Height, o.Width, o.Height, format)
+	// Keep the desktop's actual aspect ratio. Encoding a 16:9 black
+	// border here would add a second letterbox on a different display.
+	scale := fmt.Sprintf("scale=%d:%d:flags=fast_bilinear:force_original_aspect_ratio=decrease:force_divisible_by=2", o.Width, o.Height)
 	if camera {
-		scale = fmt.Sprintf("fps=%d,", o.FPS) + scale
+		scale = fmt.Sprintf("fps=%d,", o.FPS) + scale + fmt.Sprintf(",pad=%d:%d:(ow-iw)/2:(oh-ih)/2", o.Width, o.Height)
 	}
+	scale += ",setsar=1,format=" + format
 	args := []string{"-map", "0:v:0", "-vf", scale, "-c:v", o.Encoder}
 	args = append(args, passThrough()...)
 	switch o.Encoder {

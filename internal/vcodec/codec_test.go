@@ -110,26 +110,32 @@ func TestRoundTripResize(t *testing.T) {
 		t.Fatalf("expected four frames and repeated headers, got %d", len(units))
 	}
 	for _, start := range []int{0, 2} {
-		in := make(chan []byte, len(units))
-		for _, unit := range units[start:] {
-			in <- unit
-		}
-		close(in)
-		count := start
-		err = Decode(ctx, in, func(img *image.RGBA) {
-			if img.Rect.Size() != image.Pt(320, 180) || img.RGBAAt(160, 90).R < 220 {
-				t.Errorf("bad decoded image %v", img.Rect)
+		for _, yuv := range []bool{false, true} {
+			in := make(chan []byte, len(units))
+			for _, unit := range units[start:] {
+				in <- unit
 			}
-			if count < 3 && (img.RGBAAt(10, 90).R > 25 || img.RGBAAt(160, 10).R < 220) {
-				t.Errorf("expected side bars on frame %d", count)
+			close(in)
+			count := start
+			check := func(img image.Image) {
+				size := image.Pt(180, 180)
+				if count == 3 {
+					size = image.Pt(320, 90)
+				}
+				red, _, _, _ := img.At(5, 5).RGBA()
+				if img.Bounds().Size() != size || red < 220*257 {
+					t.Errorf("wrong aspect or baked-in bars on frame %d, got %v", count, img.Bounds())
+				}
+				count++
 			}
-			if count == 3 && (img.RGBAAt(10, 90).R < 220 || img.RGBAAt(160, 10).R > 25) {
-				t.Error("expected top/bottom bars after resize")
+			if yuv {
+				err = DecodeYUV(ctx, in, func(img *image.YCbCr) { check(img) })
+			} else {
+				err = Decode(ctx, in, func(img *image.RGBA) { check(img) })
 			}
-			count++
-		})
-		if err != nil || count != 4 {
-			t.Fatalf("decoding from %d got %d frames: %v", start, count-start, err)
+			if err != nil || count != 4 {
+				t.Fatalf("decoding from %d, YUV %v, got %d frames: %v", start, yuv, count-start, err)
+			}
 		}
 	}
 }
@@ -312,5 +318,23 @@ func TestCameraFilter(t *testing.T) {
 	})
 	if err != nil || count != 3 {
 		t.Fatalf("camera filter: %d units, %v", count, err)
+	}
+}
+
+func TestYUVInput(t *testing.T) {
+	for _, header := range []string{"P5\n2562 3\n255\n", "P5\n2 2163\n255\n", "P5\n3 3\n255\n", "P5\n2 4\n255\n", "P5\n2 3\n255\n"} {
+		if readYUV(bytes.NewBufferString(header), func(*image.YCbCr) { t.Error("unexpected frame") }) == nil {
+			t.Fatal("accepted invalid or truncated frame")
+		}
+	}
+	// No character in the first row of a binary plane is whitespace to skip.
+	data := append([]byte("P5\n2 6\n255\n"), 10, 32, 1, 0, 255, 20, 21, 22, 100, 150, 110, 160)
+	err := readYUV(bytes.NewReader(data), func(f *image.YCbCr) {
+		if f.Y[0] != 10 || f.Y[1] != 32 || f.YCbCrAt(1, 3) != (color.YCbCr{Y: 22, Cb: 110, Cr: 160}) {
+			t.Error("misaligned planes")
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }

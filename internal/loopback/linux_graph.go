@@ -4,7 +4,6 @@ package loopback
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"strconv"
@@ -103,6 +102,35 @@ func (g pwGraph) routes(name, self string) (map[route]string, bool) {
 	return want, inputs["FL"] != 0 && inputs["FR"] != 0
 }
 
+// A failed link request is harmless if its source has vanished or the
+// requested application output is already connected to that exact input.
+// The monitor still has to validate the link before PCM can be forwarded.
+func linkResolved(snapshot []pwObject, name, self string, out int, target string) bool {
+	graph := make(pwGraph)
+	for _, o := range snapshot {
+		if o.Info != nil {
+			graph[o.ID] = o
+		}
+	}
+	if len(graph) == 0 {
+		return false
+	}
+	if graph[out].Type != "PipeWire:Interface:Port" {
+		return true
+	}
+	want, _ := graph.routes(name, self)
+	for _, o := range graph {
+		if o.Type != "PipeWire:Interface:Link" {
+			continue
+		}
+		p := o.Info.Props
+		if p.id("link.output.port") == out && want[route{out, p.id("link.input.port")}] == target {
+			return true
+		}
+	}
+	return false
+}
+
 // pw-dump -m emits an initial snapshot followed by arrays of changed objects.
 // A removed object has null info. Session-manager links to other devices are
 // left alone. Only forward PCM after the graph confirms the private links.
@@ -147,7 +175,7 @@ func watchGraph(src io.Reader, name, self string, state func(ready, active bool)
 			}
 			if want[r] == "" {
 				state(ready, false)
-				return errors.New("共享输入连接到了未授权的音频源")
+				return hint("检测到非应用播放源，已停止声音共享")
 			}
 			connected[r] = true
 			active = true
@@ -160,7 +188,7 @@ func watchGraph(src io.Reader, name, self string, state func(ready, active bool)
 				continue
 			}
 			if err := link(r.from, target); err != nil {
-				return fmt.Errorf("无法连接应用播放流：%w", err)
+				return hint("无法连接应用播放流，请重新开启共享声音")
 			}
 			connected[r] = true
 		}

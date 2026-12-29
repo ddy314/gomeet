@@ -19,6 +19,7 @@ type roomLink struct {
 	incoming      *packetio.Buffer
 	send          func([]byte)
 	closed        atomic.Bool
+	lastAudio     []byte // only the room loop delivers inbound packets
 	writeDeadline atomic.Int64
 }
 

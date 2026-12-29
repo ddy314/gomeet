@@ -5,6 +5,7 @@ package meeting
 import (
 	"context"
 	"errors"
+	"io"
 	"slices"
 	"strings"
 	"sync"
@@ -95,6 +96,8 @@ type room struct {
 	media           chan queuedMedia
 	me              Member
 	mic             *microphone
+	micEpoch        atomic.Uint64
+	lastMicRecovery time.Time
 	warning         string
 	peers           map[string]*peer
 	last            State
@@ -171,12 +174,16 @@ func (r *room) publish() {
 		state.Warning = r.videoWarning
 	}
 	for _, p := range r.peers {
-		state.Others = append(state.Others, Participant{Member: p.Member, Speaking: !p.Muted && p.meter.active(), Status: p.status(), Camera: p.video[camera].Load(), Screen: p.video[screen].Load(), ComputerSound: p.computer.Load() != nil})
+		status := p.status()
+		if p.audioStalled(time.Now(), status == Connected) && state.Warning == "" && !r.audio.Disabled {
+			state.Warning = p.Name + " 的语音数据已中断，请对方检查麦克风或网络。"
+		}
+		state.Others = append(state.Others, Participant{Member: p.Member, Speaking: !p.Muted && p.meter.active(), Status: status, Camera: p.video[camera].Load(), Screen: p.video[screen].Load(), ComputerSound: p.computer.Load() != nil})
 	}
 	slices.SortFunc(state.Others, func(a, b Participant) int { return strings.Compare(a.ID, b.ID) })
 	r.mixer.update(r.audio)
 	if state.Warning == "" && r.mixer.failed {
-		state.Warning = "扬声器不可用，请在麦克风旁的菜单中重新选择播放设备"
+		state.Warning = "扬声器不可用，正在自动重试。也可在麦克风旁的菜单更换设备。"
 	}
 	if state.Self != r.last.Self || state.Warning != r.last.Warning || !slices.Equal(state.Others, r.last.Others) {
 		r.last = state
@@ -201,8 +208,7 @@ func (r *room) changeAudio(next Audio) error {
 		r.warning = ""
 	}
 	if r.mic != nil && (next.Disabled || next.Microphone != prev.Microphone) {
-		r.mic.close()
-		r.mic = nil
+		r.closeMic()
 		if next.Disabled {
 			if err := r.send(message{Type: "mute", Muted: true}); err != nil {
 				return err
@@ -217,15 +223,34 @@ func (r *room) changeAudio(next Audio) error {
 	return nil
 }
 
+func (r *room) closeMic() {
+	r.mic.close()
+	r.mic = nil
+	r.micEpoch.Add(1)
+}
+
+// A stalled backend may still have a valid device. Try opening it once,
+// only while the user still has an open microphone. Repeated stalls,
+// hot-unplug and explicit mute never cause an automatic unmute.
+func (r *room) micEnded(cause error) error {
+	r.closeMic()
+	if errors.Is(cause, io.ErrNoProgress) && !r.audio.Disabled && time.Since(r.lastMicRecovery) > 30*time.Second {
+		r.lastMicRecovery = time.Now()
+		return r.toggleMic()
+	}
+	r.warning = "麦克风已断开，请检查后重新打开"
+	return r.send(message{Type: "mute", Muted: true})
+}
+
 func (r *room) toggleMic() error {
 	if r.audio.Disabled {
 		return nil
 	}
 	r.warning = ""
 	if r.mic != nil {
-		r.mic.close()
-		r.mic = nil
+		r.closeMic()
 	} else {
+		r.micEpoch.Add(1)
 		mic, err := startMic(r.ctx, r.session.backend, r.audio.Microphone, r.track, &r.session.input, r.audio.NoiseDisabled)
 		if err != nil {
 			r.warning = "无法打开麦克风，请检查系统权限或重新选择输入设备"
@@ -289,25 +314,12 @@ func (r *room) loop() error {
 			continue
 		default:
 		}
-		ready := r.vq.ready
-		if len(r.media) > 0 {
-			ready = nil // Voice and ICE take precedence over bulk video.
-		}
 		select {
-		case msg := <-ready:
-			if r.peers[msg.To] == nil {
-				continue
-			}
-			err = r.send(msg)
-			if err == nil {
-				continue
-			}
 		case <-r.ctx.Done():
 			return nil
 		case <-ticker.C:
-		case <-stopped:
-			err = r.toggleMic()
-			r.warning = "麦克风已断开，请检查后重新打开"
+		case cause := <-stopped:
+			err = r.micEnded(cause)
 		case cmd := <-r.session.commands:
 			err = cmd(r)
 		case <-r.mixer.wake:

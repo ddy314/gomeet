@@ -15,8 +15,8 @@ import (
 	"time"
 )
 
-// An isolated server with only a dummy driver and null sink. Never start a
-// session manager or load ALSA, PulseAudio, Bluetooth or hardware discovery.
+// An isolated server with only a dummy driver and null sink. Optional
+// WirePlumber policy and PipeWire-Pulse run without any hardware discovery.
 const testServer = `
 context.properties = { core.daemon = true core.name = pipewire-0 support.dbus = false }
 context.spa-libs = {
@@ -32,6 +32,7 @@ context.modules = [
     { name = libpipewire-module-access }
     { name = libpipewire-module-adapter }
     { name = libpipewire-module-link-factory }
+    %s
 ]
 context.objects = [
     { factory = spa-node-factory args = { factory.name = support.node.driver node.name = Dummy-Driver priority.driver = 20000 } }
@@ -44,12 +45,28 @@ func TestIsolatedPipeWire(t *testing.T) {
 		t.Skip("set GOMEET_TEST_PIPEWIRE=1 for isolated PipeWire integration")
 	}
 	dir := t.TempDir()
+	pulse := os.Getenv("GOMEET_TEST_PULSE") == "1"
 	t.Setenv("XDG_RUNTIME_DIR", dir)
 	t.Setenv("PIPEWIRE_RUNTIME_DIR", dir)
 	t.Setenv("PIPEWIRE_REMOTE", "pipewire-0")
 	t.Setenv("XDG_CONFIG_HOME", dir)
+	t.Setenv("XDG_STATE_HOME", dir)
+	t.Setenv("XDG_CACHE_HOME", dir)
+	t.Setenv("HOME", dir)
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path="+filepath.Join(dir, "no-dbus"))
+	t.Setenv("DBUS_SYSTEM_BUS_ADDRESS", "unix:path="+filepath.Join(dir, "no-system-dbus"))
+	t.Setenv("PULSE_RUNTIME_PATH", dir)
+	t.Setenv("PULSE_SERVER", "unix:"+filepath.Join(dir, "native"))
+	var modules string
+	if pulse {
+		modules = `
+    { name = libpipewire-module-session-manager }
+    { name = libpipewire-module-client-device }
+    { name = libpipewire-module-spa-device-factory }
+`
+	}
 	config := filepath.Join(dir, "synthetic.conf")
-	if err := os.WriteFile(config, []byte(testServer), 0600); err != nil {
+	if err := os.WriteFile(config, []byte(fmt.Sprintf(testServer, modules)), 0600); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -71,6 +88,13 @@ func TestIsolatedPipeWire(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+	if pulse {
+		t.Setenv("WIREPLUMBER_DEBUG", "0")
+		t.Setenv("PIPEWIRE_DEBUG", "0")
+		start(exec.CommandContext(ctx, "wireplumber", "-p", "policy"))
+		start(exec.CommandContext(ctx, "pipewire-pulse"))
+		time.Sleep(400 * time.Millisecond)
+	}
 	tone := func(name string, hz, pid int) *exec.Cmd {
 		data := make([]byte, 48000*10*8)
 		for i := 0; i < len(data); i += 8 {
@@ -79,10 +103,22 @@ func TestIsolatedPipeWire(t *testing.T) {
 			binary.NativeEndian.PutUint32(data[i+4:], math.Float32bits(v))
 		}
 		props := fmt.Sprintf(`{"node.name":"%s","application.process.id":%d,"adapter.auto-port-config":{"mode":"dsp","position":"preserve"}}`, name, pid)
-		cmd := exec.CommandContext(ctx, "pw-play", "--target", "0", "--properties", props,
-			"--raw", "--format", "f32", "--rate", "48000", "--channels", "2", "--channel-map", "FL,FR", "-")
+		var cmd *exec.Cmd
+		if pulse && name != "Self" {
+			cmd = exec.CommandContext(ctx, "pacat", "--playback", "--device=Null", "--client-name="+name, "--raw", "--format=float32ne", "--rate=48000", "--channels=2", "--latency-msec=20")
+		} else {
+			target := "0"
+			if pulse {
+				target = "Null"
+			}
+			cmd = exec.CommandContext(ctx, "pw-play", "--target", target, "--properties", props,
+				"--raw", "--format", "f32", "--rate", "48000", "--channels", "2", "--channel-map", "FL,FR", "-")
+		}
 		cmd.Stdin = bytes.NewReader(data)
 		start(cmd)
+		if pulse {
+			return cmd // WirePlumber connects playback to Null.
+		}
 		for _, side := range []string{"FL", "FR"} {
 			for i := 0; ; i++ {
 				b, err := exec.CommandContext(ctx, "pw-link", name+":output_"+side, "Null:playback_"+side).CombinedOutput()
@@ -99,6 +135,12 @@ func TestIsolatedPipeWire(t *testing.T) {
 		return cmd
 	}
 	tone("Self", 1800, os.Getpid())
+	if pulse {
+		// Have playback running while WirePlumber configures the recorder.
+		tone("Existing", 0, 0)
+		tone("Existing", 0, 0)
+		time.Sleep(100 * time.Millisecond)
+	}
 	level := func(buf []float32, hz int) float64 {
 		var x, y float64
 		for i, v := range buf {
@@ -158,6 +200,7 @@ func TestIsolatedPipeWire(t *testing.T) {
 	}
 	links, err := exec.CommandContext(ctx, "pw-link", "-il").Output()
 	if err != nil || bytes.Contains(links, []byte("gomeet-share-")) ||
+		(pulse && bytes.Count(links, []byte("Existing:output_")) != 4) ||
 		bytes.Count(links, []byte("Self:output_")) != 2 || bytes.Count(links, []byte("Second:output_")) != 2 {
 		t.Fatalf("unexpected graph after stop: %s, err: %v", links, err)
 	}
