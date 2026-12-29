@@ -46,6 +46,7 @@ func (m *meter) observe(pcm []float32) {
 func (m *meter) active() bool { return time.Now().UnixMilli()-m.lastVoice.Load() < 350 }
 
 type voiceOptions struct {
+	ssm      bool
 	disabled bool
 	profile  *voice.Profile
 	gpu      bool
@@ -101,7 +102,7 @@ func startMic(parent context.Context, backend audiocapture.Backend, audio Audio,
 }
 
 func (m *microphone) configure(audio Audio) {
-	next := voiceOptions{disabled: audio.NoiseDisabled, gpu: audio.VoiceGPU}
+	next := voiceOptions{disabled: audio.NoiseDisabled, gpu: audio.VoiceGPU, ssm: audio.VoiceSSM}
 	if audio.VoiceEnabled && audio.Voice.Valid() {
 		next.disabled = false
 		next.profile = audio.Voice
@@ -131,11 +132,11 @@ func (m *microphone) processInput(pcm *[frameSize]float32) {
 		if opts.disabled {
 			m.closeStream()
 		} else if m.stream == nil {
-			m.stream = voice.New(opts.profile, opts.gpu)
+			m.stream = voice.NewModel(opts.profile, opts.gpu, opts.ssm)
 		} else {
 			m.stream.SetProfile(opts.profile)
-			if opts.gpu != (previous != nil && previous.gpu) {
-				m.stream.SetGPU(opts.gpu)
+			if previous == nil || opts.ssm != previous.ssm || opts.gpu != previous.gpu {
+				m.stream.SelectModel(opts.ssm, opts.gpu)
 			}
 		}
 	}

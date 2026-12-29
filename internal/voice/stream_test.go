@@ -232,9 +232,14 @@ func benchStream(b *testing.B, p *Profile) {
 
 // Check the 187.5 Hz band nearest the fundamental of a steady noisy signal.
 func TestNoiseGainFlutter(t *testing.T) {
+	t.Run("VoiceMask", func(t *testing.T) { checkFlutter(t, false) })
+	t.Run("SSM", func(t *testing.T) { checkFlutter(t, true) })
+}
+
+func checkFlutter(t *testing.T, ssm bool) {
 	rng := rand.New(rand.NewPCG(71, 81))
 	for _, amplitude := range []float64{.002, .003, .004, .005, .006, .008, .01} {
-		reducer := New(nil, false)
+		reducer := NewModel(nil, false, ssm)
 		var prev, peak float64
 		var transitions int
 		for f := 0; f < 200; f++ {

@@ -15,6 +15,8 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
+const ssmLabel = "SSM 流式增强（实验性）"
+
 func testVoice() *voice.Profile {
 	p := &voice.Profile{Version: 2, Shape: [64]float32{1, -1, 1, -1, 1, -1, 1, -1}}
 	for i := range p.Templates {
@@ -61,6 +63,9 @@ func TestVoiceSettings(t *testing.T) {
 	click(t, tt, "开始录制")
 	waitText(t, tt, "有效语音  7 / 60 秒")
 	waitText(t, tt, "等待说话")
+	if sw, ok := tt.AccessByRole(ui.RoleSwitch, ssmLabel); !ok || !sw.Disabled || sw.Offscreen || sw.Bounds != sw.UnclippedBounds {
+		t.Fatalf("SSM switch must be visible and disabled during enrollment: %+v", sw)
+	}
 	shot(t, tt, "voice-paused")
 	_ = tt.Click("完成录制")
 	close(resume)
@@ -76,9 +81,10 @@ func TestVoiceSettings(t *testing.T) {
 	click(t, tt, "常规")
 	click(t, tt, voiceTab)
 	click(t, tt, "GPU 加速")
+	click(t, tt, ssmLabel)
 	click(t, tt, "保存")
 	p := loadPreferences(path)
-	if !p.Voice.Valid() || *p.Voice != *testVoice() || !p.VoiceEnabled || p.NoiseDisabled || !p.VoiceGPU || p.Microphone != "usb" {
+	if !p.Voice.Valid() || *p.Voice != *testVoice() || !p.VoiceEnabled || p.NoiseDisabled || !p.VoiceGPU || !p.VoiceSSM || p.Microphone != "usb" {
 		t.Fatal(p)
 	}
 	if info, err := os.Stat(path); err != nil || (runtime.GOOS != "windows" && info.Mode().Perm() != 0600) {
@@ -87,7 +93,7 @@ func TestVoiceSettings(t *testing.T) {
 	click(t, tt, "选择音频设备")
 	waitText(t, tt, "选择麦克风")
 	click(t, tt, "内置麦克风")
-	if saved := loadPreferences(path); saved.Microphone != "mic" || !saved.Voice.Valid() || !saved.VoiceEnabled || !saved.VoiceGPU {
+	if saved := loadPreferences(path); saved.Microphone != "mic" || !saved.Voice.Valid() || !saved.VoiceEnabled || !saved.VoiceGPU || !saved.VoiceSSM {
 		t.Fatal(saved)
 	}
 	a.enrollVoice = func(context.Context, string, <-chan struct{}, func(meeting.EnrollProgress)) (*voice.Profile, error) {
@@ -144,6 +150,49 @@ func TestVoiceSettings(t *testing.T) {
 	}
 	if u := tt.Untracked(); len(u) > 0 {
 		t.Fatal(u)
+	}
+}
+
+func TestVoiceSSMSettings(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settings.json")
+	a := newApp(preferences{Name: "小夏"}, path)
+	tt := ui.NewTester(a.view, 800, 560)
+	defer tt.Close()
+	open := func(want bool) {
+		t.Helper()
+		click(t, tt, "设置")
+		click(t, tt, voiceTab)
+		for _, name := range []string{"个人语音增强", ssmLabel, "GPU 加速"} {
+			sw, ok := tt.AccessByRole(ui.RoleSwitch, name)
+			if !ok || sw.Offscreen || sw.Bounds != sw.UnclippedBounds {
+				t.Fatalf("missing or clipped switch %q: %+v", name, sw)
+			}
+			if name == ssmLabel && (sw.Disabled || sw.Checked != want) {
+				t.Fatalf("expected SSM available and checked=%t: %+v", want, sw)
+			}
+		}
+	}
+	open(false)
+	click(t, tt, ssmLabel)
+	click(t, tt, "取消")
+	if a.audio.Peek().VoiceSSM || loadPreferences(path).VoiceSSM {
+		t.Fatal("canceled SSM change was applied")
+	}
+	open(false)
+	click(t, tt, ssmLabel)
+	click(t, tt, "常规")
+	click(t, tt, "保存")
+	for _, p := range []preferences{a.preferences(), loadPreferences(path)} {
+		if !p.VoiceSSM || p.VoiceGPU || p.VoiceEnabled || p.NoiseDisabled || p.Voice != nil {
+			t.Fatalf("SSM should work independently of GPU and enrollment: %+v", p)
+		}
+	}
+	open(true)
+	shot(t, tt, "voice-ssm")
+	click(t, tt, ssmLabel)
+	click(t, tt, "保存")
+	if a.audio.Peek().VoiceSSM || loadPreferences(path).VoiceSSM {
+		t.Fatal("failed to return to the default model")
 	}
 }
 

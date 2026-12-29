@@ -17,16 +17,17 @@ var (
 )
 
 type voiceDraft struct {
-	profile                        *ui.Signal[*voice.Profile]
-	noise, enabled, gpu, recording *ui.Signal[bool]
+	profile                             *ui.Signal[*voice.Profile]
+	noise, enabled, gpu, ssm, recording *ui.Signal[bool]
 }
 
 func newVoiceDraft(p preferences) voiceDraft {
 	d := voiceDraft{
 		profile: ui.NewSignal(p.Voice), enabled: ui.NewSignal(p.VoiceEnabled),
-		noise: ui.NewSignal(!p.NoiseDisabled), gpu: ui.NewSignal(p.VoiceGPU), recording: ui.NewSignal(false),
+		noise: ui.NewSignal(!p.NoiseDisabled), gpu: ui.NewSignal(p.VoiceGPU),
+		ssm: ui.NewSignal(p.VoiceSSM), recording: ui.NewSignal(false),
 	}
-	// Both switches belong to this draft, even while their tab is hidden.
+	// Keep personal enhancement and denoising in sync across tabs.
 	ui.Effect(func() {
 		if d.enabled.Get() {
 			d.noise.Set(true)
@@ -104,7 +105,7 @@ func (a *app) voiceSection(d voiceDraft, input *ui.Signal[string]) {
 		d.enabled.Set(false)
 	}
 
-	ui.Column().Style(s.Gap(12)).Children(func() {
+	ui.Column().Style(s.Gap(9)).Children(func() {
 		ui.Row().Style(s.Gap(10), s.Height(30)).Children(func() {
 			ui.Text(voiceTab).Style(s.FontSize(21), s.FontWeight(s.Bold))
 			ui.Text("实验性").Style(s.FontSize(12), s.TextColor(highlight), s.Background(s.Hex("#293f61")), s.Radius(6), s.Padding(3, 7))
@@ -113,7 +114,7 @@ func (a *app) voiceSection(d voiceDraft, input *ui.Signal[string]) {
 				ui.Text("使用「音频」中选择的麦克风").Style(s.TextColor(light), s.FontSize(13))
 			})
 		})
-		ui.Column().Style(s.Background(s.Hex("#182130")), s.Padding(13, 16), s.Radius(12), s.Gap(9)).Children(func() {
+		ui.Column().Style(s.Background(s.Hex("#182130")), s.Padding(8, 16), s.Radius(12), s.Gap(4)).Children(func() {
 			ui.Dynamic(func() {
 				if d.recording.Get() {
 					voiceProgress(progress, finish, stop)
@@ -168,9 +169,11 @@ func (a *app) voiceSection(d voiceDraft, input *ui.Signal[string]) {
 				})
 			})
 		})
-		option := s.Of(s.Height(50), s.Disabled(s.Opacity(.78)))
+		option := s.Of(s.Height(44), s.Disabled(s.Opacity(.78)))
 		preference("个人语音增强", "开启后自动降噪并突出你的声音，关闭后保留通用降噪。", d.enabled).
 			Style(option).Disabled(func() bool { return d.profile.Get() == nil || d.recording.Get() })
+		preference("SSM 流式增强（实验性）", "降噪时参考此前的语音，实时调整各频段的音量和相位。", d.ssm).
+			Style(option).Disabled(d.recording)
 		preference("GPU 加速", "加速通用降噪和个人增强，OpenCL 不可用时自动使用 CPU。", d.gpu).
 			Style(option).Disabled(d.recording)
 	})

@@ -89,6 +89,14 @@ func startGPU() *gpuWorker {
 // SetGPU changes the inference backend between frames. Both backends
 // share the same overlap, spectral history and gain smoothing state.
 func (s *Stream) SetGPU(enabled bool) {
+	if s.ssm != nil {
+		if enabled && s.ssm.worker == nil {
+			s.ssm.worker = startSSM()
+		} else if !enabled {
+			s.Close()
+		}
+		return
+	}
 	if enabled && s.gpu == nil {
 		s.gpu = startGPU()
 	} else if !enabled {
@@ -97,6 +105,10 @@ func (s *Stream) SetGPU(enabled bool) {
 }
 
 func (s *Stream) Close() {
+	if s.ssm != nil && s.ssm.worker != nil {
+		close(s.ssm.worker.stop)
+		s.ssm.worker = nil
+	}
 	if g := s.gpu; g != nil {
 		close(g.stop)
 		s.gpu = nil
@@ -118,9 +130,11 @@ func (s *Stream) infer(x *[2][640]float32) [2][128]float32 {
 				g.timer.Stop()
 				if ok && validMask(&result[0]) && validMask(&result[1]) {
 					g.completed++
+					s.stats.GPU++
 					return result
 				}
 			case <-g.timer.C:
+				s.stats.Timeouts++
 			}
 			// Do not recycle a late reply as the mask for a later hop.
 			s.Close()

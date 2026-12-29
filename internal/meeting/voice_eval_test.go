@@ -7,6 +7,8 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"runtime"
+	"sync"
 	"testing"
 
 	"github.com/ddy314/gomeet/internal/voice"
@@ -34,6 +36,11 @@ func TestHeldOutVoice(t *testing.T) {
 	if dir == "" {
 		t.Skip("see scripts/voice")
 	}
+	model := os.Getenv("GOMEET_VOICE_MODEL")
+	if model != "ssm" && model != "stable" && model != "" {
+		t.Fatal("unknown model")
+	}
+	t.Log("SSM:", model == "ssm")
 	files, _ := filepath.Glob(filepath.Join(dir, "*.pcm"))
 	n := len(files)
 	if n != 8 && n != 40 {
@@ -99,31 +106,51 @@ func TestHeldOutVoice(t *testing.T) {
 		n, beatsGeneric, beatsWrong, beatsShort int
 		raw, generic, short, long, wrong        float64
 	}
+	// Parallelize independent synthetic streams, retaining the original
+	// deterministic accumulation order. Timing is measured separately.
+	type score struct{ raw, generic, short, long, wrong float64 }
+	scores := make([]score, len(trials))
+	jobs := make(chan int)
+	var wg sync.WaitGroup
+	for range min(8, runtime.GOMAXPROCS(0)) {
+		wg.Go(func() {
+			for index := range jobs {
+				tc := trials[index]
+				i := tc.i
+				mix := append([]float32{}, clips[i]...)
+				for k, v := range tc.bg {
+					mix[k] += v
+				}
+				filter := func(p *voice.Profile) float64 {
+					m := microphone{input: new(gain)}
+					m.configure(Audio{VoiceSSM: model == "ssm", VoiceEnabled: p != nil, Voice: p})
+					out := append([]float32{}, mix...)
+					for k := 0; k < len(out); k += frameSize {
+						m.processInput((*[frameSize]float32)(out[k:]))
+					}
+					m.closeStream()
+					return scoreVoice(clips[i], out, voice.Delay)
+				}
+				scores[index] = score{scoreVoice(clips[i], mix, 0), filter(nil), filter(short[i]), filter(long[i]), filter(long[tc.j])}
+			}
+		})
+	}
+	for i := range trials {
+		jobs <- i
+	}
+	close(jobs)
+	wg.Wait()
 	stats := make(map[string]*results)
-	for _, tc := range trials {
-		i := tc.i
-		mix := append([]float32{}, clips[i]...)
-		for k, v := range tc.bg {
-			mix[k] += v
-		}
+	for index, tc := range trials {
 		r := stats[tc.label]
 		if r == nil {
 			r = new(results)
 			stats[tc.label] = r
 		}
-		filter := func(p *voice.Profile) float64 {
-			m := microphone{input: new(gain)}
-			m.configure(Audio{VoiceEnabled: p != nil, Voice: p})
-			out := append([]float32{}, mix...)
-			for k := 0; k < len(out); k += frameSize {
-				m.processInput((*[frameSize]float32)(out[k:]))
-			}
-			m.closeStream()
-			return scoreVoice(clips[i], out, voice.Delay)
-		}
-		g, a, b, w := filter(nil), filter(short[i]), filter(long[i]), filter(long[tc.j])
+		v := scores[index]
+		g, a, b, w := v.generic, v.short, v.long, v.wrong
 		r.n++
-		r.raw += scoreVoice(clips[i], mix, 0)
+		r.raw += v.raw
 		r.generic += g
 		r.short += a
 		r.long += b

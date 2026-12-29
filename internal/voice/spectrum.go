@@ -87,17 +87,24 @@ func (s *spectrum) analyze(x []float32, bins *[size]complex64) (power [64]float3
 }
 
 func (s *spectrum) synthesize(x []float32, bins *[size]complex64, gain *[64]float32) {
+	s.synthesizeComplex(x, bins, gain, nil)
+}
+
+func (s *spectrum) synthesizeComplex(x []float32, bins *[size]complex64, gain *[64]float32, quadrature []float32) {
 	// Keep sibilants above the training band. Attenuate the very high
 	// end conservatively according to the adjacent four speech bands.
 	top := .25 * (gain[60] + gain[61] + gain[62] + gain[63])
 	bins[0] *= complex(gain[0], 0)
 	for k := 1; k <= size/2; k++ {
-		g := top
+		g, q := top, float32(0)
 		if k < len(bandOf) {
 			g = gain[bandOf[k]]
+			if quadrature != nil {
+				q = quadrature[bandOf[k]]
+			}
 		}
 		// IFFT via conj(FFT(conj(X))). Only the real output is needed.
-		v := bins[k] * complex(g, 0)
+		v := bins[k] * complex(g, q)
 		bins[k], bins[size-k] = complex(real(v), -imag(v)), v
 	}
 	fft(bins)

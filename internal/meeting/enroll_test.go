@@ -190,3 +190,25 @@ func TestBackendSwitchPreservesWindow(t *testing.T) {
 		t.Fatal("switch discarded a pending sample or reset the denoiser")
 	}
 }
+
+func TestMicrophoneModelSwitch(t *testing.T) {
+	m := microphone{input: new(gain)}
+	defer m.closeStream()
+	opt := Audio{VoiceEnabled: true, Voice: &voice.Profile{Version: 1, Shape: [64]float32{1, -1}}}
+	m.configure(opt)
+	var frame [frameSize]float32
+	m.processInput(&frame)
+	s := m.stream
+	for _, mode := range []bool{true, false, true} {
+		clear(frame[:])
+		frame[frameSize-20] = .5
+		m.processInput(&frame)
+		clear(frame[:])
+		opt.VoiceSSM = mode
+		m.configure(opt)
+		m.processInput(&frame)
+		if m.stream != s || m.active.ssm != mode || frame[voice.Delay-20] == 0 {
+			t.Fatal("changing the enhancer reset the microphone or lost the delayed impulse")
+		}
+	}
+}

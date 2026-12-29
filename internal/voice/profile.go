@@ -15,15 +15,19 @@ type Profile struct {
 	Shape   [64]float32 `json:"shape"`
 	// No segment ordering or offsets. Version 1 stores the mean only.
 	Templates [examples][64]float32 `json:"templates,omitzero"`
+	// Model-specific cache. Older versions ignore it. A new speaker
+	// encoder must use a new key and rederive it from the stored spectra.
+	Embedding [128]float32 `json:"ssm1,omitzero"`
 }
 
 // Avoid padding or truncating malformed arrays. Invalid profiles must not
 // prevent the app from loading the user's other settings.
 func (p *Profile) UnmarshalJSON(data []byte) error {
 	var v struct {
-		Version   int          `json:"version"`
-		Shape     []*float32   `json:"shape"`
-		Templates [][]*float32 `json:"templates"`
+		Version   int             `json:"version"`
+		Shape     []*float32      `json:"shape"`
+		Templates [][]*float32    `json:"templates"`
+		Embedding json.RawMessage `json:"ssm1"`
 	}
 	*p = Profile{}
 	if err := json.Unmarshal(data, &v); err != nil || len(v.Shape) != len(p.Shape) {
@@ -55,6 +59,16 @@ func (p *Profile) UnmarshalJSON(data []byte) error {
 		}
 	}
 	p.Version = v.Version
+	var cache []*float32
+	if len(v.Embedding) > 0 && json.Unmarshal(v.Embedding, &cache) == nil && len(cache) == len(p.Embedding) {
+		for i, x := range cache {
+			if x == nil || !(*x >= -32 && *x <= 32) {
+				clear(p.Embedding[:])
+				break
+			}
+			p.Embedding[i] = *x
+		}
+	}
 	return nil
 }
 
@@ -72,6 +86,11 @@ func validShape(a *[64]float32) bool {
 func (p *Profile) Valid() bool {
 	if p == nil || !validShape(&p.Shape) {
 		return false
+	}
+	for _, x := range p.Embedding {
+		if !(x >= -32 && x <= 32) {
+			return false
+		}
 	}
 	if p.Version == 1 {
 		return true
@@ -245,5 +264,6 @@ func (e *Enrollment) Profile() (*Profile, error) {
 	if !p.Valid() {
 		return nil, errors.New("声音特征异常，请重新录制")
 	}
+	p.Embedding = p.encodeSpeaker()
 	return p, nil
 }

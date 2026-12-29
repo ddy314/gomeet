@@ -57,6 +57,7 @@ type preferences struct {
 	Voice         *voice.Profile `json:"voice,omitempty"`
 	VoiceEnabled  bool           `json:"voiceEnabled,omitempty"`
 	VoiceGPU      bool           `json:"voiceGPU,omitempty"`
+	VoiceSSM      bool           `json:"voiceSSM,omitempty"`
 	Levels        meeting.Levels `json:"levels,omitzero"`
 	General       generalOptions `json:"general,omitzero"`
 	Name          string         `json:"name"`
@@ -67,7 +68,7 @@ type preferences struct {
 func (p preferences) audio(disabled bool) meeting.Audio {
 	return meeting.Audio{
 		Microphone: p.Microphone, Speaker: p.Speaker, NoiseDisabled: p.NoiseDisabled, Disabled: disabled,
-		Voice: p.Voice, VoiceEnabled: p.VoiceEnabled, VoiceGPU: p.VoiceGPU,
+		Voice: p.Voice, VoiceEnabled: p.VoiceEnabled, VoiceGPU: p.VoiceGPU, VoiceSSM: p.VoiceSSM,
 	}
 }
 
@@ -154,7 +155,7 @@ func (a *app) preferences() preferences {
 	return preferences{
 		Name: strings.TrimSpace(a.name.Peek()), General: a.general.Peek(), Levels: a.levels,
 		Microphone: audio.Microphone, Speaker: audio.Speaker, NoiseDisabled: audio.NoiseDisabled,
-		Voice: audio.Voice, VoiceEnabled: audio.VoiceEnabled, VoiceGPU: audio.VoiceGPU,
+		Voice: audio.Voice, VoiceEnabled: audio.VoiceEnabled, VoiceGPU: audio.VoiceGPU, VoiceSSM: audio.VoiceSSM,
 	}
 }
 

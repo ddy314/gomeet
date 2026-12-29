@@ -22,6 +22,7 @@ const (
 		(1024+1)*768 + (768+1)*512 + (512+1)*64
 	deviceTypeGPU       = 1 << 2
 	kernelWorkGroupSize = 0x11b0
+	memReadWrite        = 1 << 0
 	memWriteOnly        = 1 << 1
 	memReadOnly         = 1 << 2
 	memCopyHostPtr      = 1 << 5
@@ -113,19 +114,29 @@ func Open(weights []float32) (*Device, error) {
 	if len(weights) != modelSize {
 		return nil, fmt.Errorf("OpenCL: expected %d weights, got %d", modelSize, len(weights))
 	}
-	lib, err := loadLibrary()
-	if err != nil {
-		return nil, fmt.Errorf("load OpenCL: %w", err)
+	d := new(Device)
+	if err := d.initKernel(source, "voice", 768, 2); err != nil {
+		d.Close()
+		return nil, err
 	}
-	d := &Device{lib: lib}
-	if err := d.init(weights); err != nil {
+	packed := transpose(weights)
+	if err := d.initBuffers(
+		bufferSpec{memReadOnly | memCopyHostPtr, modelSize * 4, &packed[0]},
+		bufferSpec{memReadOnly, unsafe.Sizeof([2][640]float32{}), nil},
+		bufferSpec{memWriteOnly, unsafe.Sizeof([2][128]float32{}), nil},
+	); err != nil {
 		d.Close()
 		return nil, err
 	}
 	return d, nil
 }
 
-func (d *Device) init(weights []float32) error {
+func (d *Device) initKernel(source []byte, name string, width, groups uintptr) error {
+	lib, err := loadLibrary()
+	if err != nil {
+		return fmt.Errorf("load OpenCL: %w", err)
+	}
+	d.lib = lib
 	cl := &d.cl
 	if err := cl.bind(d.lib); err != nil {
 		return err
@@ -158,7 +169,7 @@ func (d *Device) init(weights []float32) error {
 	if err := status("build program", cl.BuildProgram(program, 1, &gpu, 0, 0, 0)); err != nil {
 		return err
 	}
-	d.kernel = cl.CreateKernel(program, "voice", &code)
+	d.kernel = cl.CreateKernel(program, name, &code)
 	if err := status("create kernel", code); err != nil {
 		return err
 	}
@@ -170,23 +181,25 @@ func (d *Device) init(weights []float32) error {
 	if limit == 0 {
 		return errors.New("OpenCL: invalid work-group limit")
 	}
-	// Prefer a full 768-wide layer, then a multiple of 64 within the limit.
-	d.groupSize = min(768, limit)
+	// Prefer a full layer, then a multiple of 64 within the limit.
+	d.groupSize = min(width, limit)
 	if d.groupSize >= 64 {
 		d.groupSize -= d.groupSize % 64
 	}
-	d.globalSize = 2 * d.groupSize
+	d.globalSize = groups * d.groupSize
+	return nil
+}
 
-	packed := transpose(weights)
-	for i, buf := range []struct {
-		flags uint64
-		bytes uintptr
-		data  *float32
-	}{
-		{memReadOnly | memCopyHostPtr, modelSize * 4, &packed[0]},
-		{memReadOnly, unsafe.Sizeof([2][640]float32{}), nil},
-		{memWriteOnly, unsafe.Sizeof([2][128]float32{}), nil},
-	} {
+type bufferSpec struct {
+	flags uint64
+	bytes uintptr
+	data  *float32
+}
+
+func (d *Device) initBuffers(specs ...bufferSpec) error {
+	cl := &d.cl
+	var code int32
+	for i, buf := range specs {
 		d.buffers[i] = cl.CreateBuffer(d.context, buf.flags, buf.bytes, buf.data, &code)
 		if err := status("create buffer", code); err != nil {
 			return err
@@ -205,17 +218,22 @@ func transpose(weights []float32) []float32 {
 		{384, 768}, {768, 768}, {768, 64},
 		{1024, 768}, {768, 512}, {512, 64},
 	} {
-		inputs, outputs := layer.inputs, layer.outputs
-		for o := range outputs {
-			for i := range inputs {
-				packed[offset+i*outputs+o] = weights[offset+o*inputs+i]
-			}
-		}
-		offset += inputs * outputs
-		copy(packed[offset:offset+outputs], weights[offset:offset+outputs])
-		offset += outputs
+		offset += transposeLinear(packed[offset:], weights[offset:], layer.inputs, layer.outputs)
 	}
 	return packed
+}
+
+// Return the layer size, including the untransposed bias vector.
+func transposeLinear(dst, src []float32, inputs, outputs int) int {
+	for o := range outputs {
+		for i := range inputs {
+			dst[i*outputs+o] = src[o*inputs+i]
+		}
+	}
+	start := inputs * outputs
+	end := start + outputs
+	copy(dst[start:end], src[start:end])
+	return end
 }
 
 // Infer dispatches one work-group per hop of a single 20 ms audio frame.

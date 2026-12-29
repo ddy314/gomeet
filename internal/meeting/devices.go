@@ -24,6 +24,7 @@ type Audio struct {
 	Voice         *voice.Profile
 	VoiceEnabled  bool
 	VoiceGPU      bool
+	VoiceSSM      bool
 	NoiseDisabled bool
 	Microphone    string
 	Speaker       string

@@ -42,7 +42,8 @@ func (a *app) settingsPanel(initial string, panel ui.Element) {
 	save := func() {
 		p.Speaker, p.Microphone = out.Peek(), in.Peek()
 		p.NoiseDisabled = !voice.noise.Peek()
-		p.Voice, p.VoiceEnabled, p.VoiceGPU = voice.profile.Peek(), voice.enabled.Peek(), voice.gpu.Peek()
+		p.Voice, p.VoiceEnabled = voice.profile.Peek(), voice.enabled.Peek()
+		p.VoiceGPU, p.VoiceSSM = voice.gpu.Peek(), voice.ssm.Peek()
 		p.Levels = meeting.Levels{Input: meeting.AtPercent(int(input.Peek())), Output: meeting.AtPercent(int(output.Peek()))}
 		p.General = generalOptions{StartUnmuted: !muted.Peek(), HideTimer: !timer.Peek(), ConfirmLeave: confirm.Peek()}
 		if err := a.save(p); err != nil {
@@ -73,7 +74,8 @@ func (a *app) settingsPanel(initial string, panel ui.Element) {
 		}
 	})
 	ui.Box().Style(s.Width(1), s.Background(line))
-	ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Padding(27, 28, 22, 28), s.Gap(14)).Children(func() {
+	ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Padding(27, 28, 22, 28), s.Gap(14),
+		s.When(func() bool { return tab.Get() == voiceTab }, s.Gap(9))).Children(func() {
 		ui.Dynamic(func() {
 			switch tab.Get() {
 			case generalTab:

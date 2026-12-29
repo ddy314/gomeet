@@ -4,9 +4,16 @@ import "math"
 
 const Delay = hop
 
+// FrameStats counts committed 20 ms packets on the stream owner goroutine.
+type FrameStats struct{ Frames, GPU, Timeouts uint64 }
+
+func (s *Stream) Stats() FrameStats { return s.stats }
+
 // A single causal analysis and synthesis path serves both modes. The
 // optional speaker head consumes the same activation as the denoiser.
 type Stream struct {
+	ssm                                *ssmStream
+	stats                              FrameStats
 	profile                            *Profile
 	spec                               spectrum
 	power, amplitude, fast, slow, gain [64]float32
@@ -19,11 +26,15 @@ type Stream struct {
 
 // A nil profile selects all speech. No enrollment or GPU is required.
 func New(profile *Profile, gpu bool) *Stream {
+	return NewModel(profile, gpu, false)
+}
+
+func NewModel(profile *Profile, gpu, ssm bool) *Stream {
 	s := new(Stream)
 	if !s.SetProfile(profile) {
 		return nil
 	}
-	s.SetGPU(gpu)
+	s.SelectModel(ssm, gpu)
 	return s
 }
 
@@ -31,13 +42,22 @@ func New(profile *Profile, gpu bool) *Stream {
 // acoustic history and the resident device weights across a live switch.
 func (s *Stream) SetProfile(profile *Profile) bool {
 	if profile == nil {
+		if s.profile != nil && s.ssm != nil {
+			s.ssm.condition(nil)
+		}
 		s.profile = nil
 		return true
 	}
 	if !profile.Valid() {
 		return false
 	}
+	if s.profile != nil && *s.profile == *profile {
+		return true
+	}
 	snapshot := *profile
+	if s.ssm != nil {
+		s.ssm.condition(&snapshot)
+	}
 	s.profile = &snapshot
 	return true
 }
@@ -95,7 +115,7 @@ func (s *Stream) features(p [64]float32) (x [640]float32) {
 func (s *Stream) gains(powers *[64]float32, mask *[128]float32, input *[640]float32) {
 	var target, total float32
 	for i, p := range powers {
-		if s.profile != nil {
+		if s.profile != nil && s.ssm == nil {
 			mask[i] = min(mask[i], mask[64+i])
 		}
 		total += p
@@ -104,6 +124,17 @@ func (s *Stream) gains(powers *[64]float32, mask *[128]float32, input *[640]floa
 	s.target += .035 * (target - s.target)
 	s.total += .035 * (total - s.total)
 	keep := min(1, max(0, (s.target/(s.total+1e-10)-.65)*4))
+	// A clean speaker should not be recolored. Fade the complex filter
+	// toward a dry signal when little background energy remains. The
+	// all-speech target includes every speaker and has a higher prior.
+	var confidence float32
+	if s.ssm != nil {
+		ratio := s.target / (s.total + 1e-10)
+		confidence = min(1, max(0, (ratio-.75)/.20))
+		if s.profile != nil {
+			confidence = min(1, max(0, (ratio-.70)/.18))
+		}
+	}
 	for i := range s.gain {
 		g := .085 + .94*mask[i]
 		dry := float32(1)
@@ -112,6 +143,10 @@ func (s *Stream) gains(powers *[64]float32, mask *[128]float32, input *[640]floa
 			dry = 1.1
 		}
 		g += keep * mask[i] * mask[i] * (dry - g)
+		if s.ssm != nil {
+			g += confidence * (dry - g)
+			mask[64+i] *= 1 - confidence
+		}
 		if s.hops > 0 {
 			speed := float32(.9)
 			if g < s.gain[i] {
@@ -149,6 +184,11 @@ func (s *Stream) Apply(frame *[2 * hop]float32) {
 		powers[h] = s.spec.analyze(frame[h*hop:], &bins[h])
 		inputs[h] = s.features(powers[h])
 		s.started = true
+	}
+	s.stats.Frames++
+	if s.ssm != nil {
+		s.applySSM(frame, &inputs, &powers, &bins)
+		return
 	}
 	masks := s.infer(&inputs)
 	for h := range masks {
