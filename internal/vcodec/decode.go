@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"image"
 	"io"
+	"sync/atomic"
+	"time"
 )
 
 const (
@@ -19,80 +21,147 @@ const (
 // Decode accepts complete Annex B access units. Each callback owns its pixels.
 // Closing input drains the decoder. Context cancellation aborts it instead.
 func Decode(ctx context.Context, input <-chan []byte, emit func(*image.RGBA)) error {
-	return decodeFrames(ctx, input, []string{"-c:v", "pam", "-pix_fmt", "rgba"}, func(r io.Reader) error { return readFrames(r, emit) })
+	return decodeStream(ctx, input, []string{"pam"}, func(_ string, r io.Reader, _ func()) error { return readFrames(r, emit) })
 }
 
 // DecodeYUV keeps 4:2:0 samples in their native video format across the
 // pipe. PGMYUV carries a size on each frame, including after a resize.
 func DecodeYUV(ctx context.Context, input <-chan []byte, emit func(*image.YCbCr)) error {
-	return decodeFrames(ctx, input, []string{"-c:v", "pgmyuv", "-pix_fmt", "yuv420p", "-threads", "1"}, func(r io.Reader) error { return readYUV(r, emit) })
+	return decodeStream(ctx, input, []string{"pgmyuv"}, func(_ string, r io.Reader, _ func()) error { return readYUV(r, emit) })
 }
 
-func decodeFrames(ctx context.Context, input <-chan []byte, output []string, read func(io.Reader) error) error {
+func decoderArgs(mode string) []string {
+	// Restrict the demuxer and protocols before reading untrusted input.
+	args := []string{"-loglevel", "error", "-filter_threads", "4", "-probesize", "32", "-analyzeduration", "1",
+		"-protocol_whitelist", "pipe", "-f", "h264", "-c:v", "h264", "-max_pixels", "9437184",
+		"-threads", "4", "-thread_type", "slice", "-flags", "+low_delay"}
+	size := fmt.Sprintf("w='min(%d,iw)':h='min(%d,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2", maxWidth, maxHeight)
+	scale := "scale=" + size + ":flags=fast_bilinear"
+	codec, pixels, container := "rawvideo", "nv12", "avi"
+	switch mode {
+	case "pam":
+		codec, pixels, container = "pam", "rgba", "image2pipe"
+	case "pgmyuv":
+		codec, pixels, container = "pgmyuv", "yuv420p", "image2pipe"
+	case "cuda", "vaapi", "d3d11va":
+		// An explicit hardware output format and hwdownload prevent a
+		// silent software decode from being reported as hardware.
+		format := mode
+		if mode == "d3d11va" {
+			format = "d3d11"
+			scale = "hwdownload,format=nv12," + scale
+		} else {
+			scale = "scale_" + mode + "=" + size + ":format=nv12,hwdownload,format=nv12"
+		}
+		args = append(args, "-hwaccel", mode, "-hwaccel_output_format", format)
+	}
+	args = append(args, "-i", "pipe:0", "-map", "0:v:0", "-vf", scale+",setsar=1", "-noautoscale")
+	args = append(args, passThrough()...)
+	return append(args, "-c:v", codec, "-pix_fmt", pixels, "-threads", "1", "-f", container, "-flush_packets", "1", "pipe:1")
+}
+
+func decodeStream(ctx context.Context, input <-chan []byte, modes []string, read func(string, io.Reader, func()) error) error {
 	path := Path()
 	if path == "" {
 		return errors.New("ffmpeg not found")
 	}
-	// Restrict the demuxer and protocols before reading untrusted input. Allow
-	// 4K sources but scale before any decoded pixels cross the pipe.
-	scale := fmt.Sprintf("scale=w='min(%d,iw)':h='min(%d,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2:flags=fast_bilinear,setsar=1", maxWidth, maxHeight)
-	args := []string{"-loglevel", "error", "-filter_threads", "4", "-probesize", "32", "-analyzeduration", "1",
-		"-protocol_whitelist", "pipe", "-f", "h264", "-c:v", "h264", "-max_pixels", "9437184",
-		"-threads", "4", "-thread_type", "slice", "-flags", "+low_delay", "-i", "pipe:0",
-		"-map", "0:v:0", "-vf", scale, "-noautoscale"}
-	args = append(args, passThrough()...)
-	args = append(args, output...)
-	args = append(args, "-f", "image2pipe", "-flush_packets", "1", "pipe:1")
-	// FFmpeg's output encoder cannot change geometry after its first
-	// frame. Drain it when the sender changes its sequence parameters,
-	// preserving the keyframe that introduces the new dimensions.
-	var pending []byte
-	feed := func(ctx context.Context, w io.Writer) error {
-		var previous []byte
-		aud := []byte{0, 0, 0, 1, 9, 0xf0}
-		for {
-			unit := pending
-			pending = nil
-			if len(unit) == 0 {
-				select {
-				case <-ctx.Done():
-					return ctx.Err()
-				case b, ok := <-input:
-					if !ok {
+	// Reopen on SPS changes. Keep a bounded prefix of compressed units
+	// until the first frame, so a rejected device cannot consume the IDR.
+	var pending [][]byte
+	waitKey := false
+	for {
+		mode := modes[0]
+		attempt, cancel := context.WithCancel(ctx)
+		var startup *time.Timer
+		var ready atomic.Bool
+		var replay [][]byte
+		total := 0
+		replayLost := false
+		feed := func(ctx context.Context, w io.Writer) error {
+			var previous []byte
+			aud := []byte{0, 0, 0, 1, 9, 0xf0}
+			for {
+				var unit []byte
+				if len(pending) > 0 {
+					unit = pending[0]
+					pending = pending[1:]
+				} else {
+					select {
+					case <-ctx.Done():
+						return ctx.Err()
+					case b, ok := <-input:
+						if !ok {
+							return nil
+						}
+						unit = b
+					}
+				}
+				if len(unit) == 0 {
+					continue
+				}
+				if len(unit) > maxUnit {
+					return errors.New("H.264 access unit too large")
+				}
+				if sps := sequenceParams(unit); len(sps) != 0 {
+					if previous != nil && !bytes.Equal(previous, sps) {
+						pending = append([][]byte{unit}, pending...)
 						return nil
 					}
-					unit = b
+					waitKey = false
+					if previous == nil {
+						previous = bytes.Clone(sps)
+					}
 				}
-			}
-			if len(unit) == 0 {
-				continue
-			}
-			if len(unit) > maxUnit {
-				return errors.New("H.264 access unit too large")
-			}
-			if sps := sequenceParams(unit); len(sps) != 0 {
-				if previous != nil && !bytes.Equal(previous, sps) {
-					pending = unit
-					return nil
+				if waitKey {
+					continue
 				}
-				if previous == nil {
-					previous = bytes.Clone(sps)
+				// Drivers can hang or consume packets without returning a
+				// surface. Start the deadline only after receiving video.
+				if startup == nil && len(modes) > 1 {
+					startup = time.AfterFunc(4*time.Second, func() {
+						if !ready.Load() {
+							cancel()
+						}
+					})
 				}
-			}
-			if _, err := w.Write(unit); err != nil {
-				return err
-			}
-			// End the current frame even if the shared desktop goes idle.
-			if _, err := w.Write(aud); err != nil {
-				return err
+				if len(modes) > 1 && !ready.Load() && !replayLost {
+					total += len(unit)
+					if total > 8<<20 || len(replay) >= 32 {
+						replayLost = true
+						replay = nil
+					} else {
+						replay = append(replay, unit)
+					}
+				} else {
+					replay = nil
+				}
+				if _, err := w.Write(unit); err != nil {
+					return err
+				}
+				// End the current frame even if the shared desktop goes idle.
+				if _, err := w.Write(aud); err != nil {
+					return err
+				}
 			}
 		}
-	}
-	for {
-		if err := run(ctx, path, args, feed, read); err != nil {
-			return err
+		err := run(attempt, path, decoderArgs(mode), feed, func(r io.Reader) error { return read(mode, r, func() { ready.Store(true) }) })
+		cancel()
+		if startup != nil {
+			startup.Stop()
 		}
-		if pending == nil {
+		if err != nil {
+			if ctx.Err() != nil || len(modes) == 1 {
+				return err
+			}
+			if ready.Load() || replayLost {
+				waitKey = true
+			} else {
+				pending = append(replay, pending...)
+			}
+			modes = modes[1:]
+			continue
+		}
+		if len(pending) == 0 {
 			return nil
 		}
 	}

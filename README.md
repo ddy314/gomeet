@@ -60,7 +60,17 @@ cd gomeet
 | 高清（默认） | 1080p，60 帧/秒 | 日常演示和视频 |
 | 精细 | 1440p，60 帧/秒 | 代码和小字较多的桌面 |
 
-共享画面会保留源窗口的宽高比。发送端先试用可用的硬件编码器，失败时回退到 libx264。静止画面降低更新频率，画面处理跟不上时优先保留新帧。多人参会时自动降低码率和分辨率，同时开摄像头和共享时优先保证共享画面。实际帧率取决于采集源、编解码能力和网络。
+共享画面保留源窗口的宽高比。画面处理跟不上时优先保留新帧。多人参会时自动降低码率和分辨率，同时开摄像头和共享时优先保证共享画面。实际帧率取决于采集源、编解码能力和网络。
+
+### 视频硬件加速
+
+默认自动探测。摄像头和共享画面都支持 H.264 硬件编解码。FFmpeg 和驱动支持时，缩放、颜色转换及 MJPEG 摄像头解码也可交给显卡。
+
+- **Windows 11** 共享整块显示器时，优先尝试 DXGI 和 D3D11 纹理直接送入 NVENC、AMF 或 QSV。窗口、无法确认显示器映射或硬件不兼容时使用 Windows Graphics Capture。
+- **Linux** 可选安装 GStreamer 的 `gst-launch-1.0`、`gst-inspect-1.0` 和 PipeWire、H.264 解析、VA 或 NVIDIA 插件。硬件探测通过后，通过桌面门户授权的 PipeWire 连接采集，尝试导入 DMA-BUF 或上传共享内存帧。此路径只把编码后的画面传给 Go。缺少相关工具或未通过探测时使用原有的桌面门户采集与 FFmpeg 编码。
+- **观看端** 在 Windows 尝试 D3D11VA，在 Linux 尝试 CUDA 或 VA-API，失败后回退软件解码。界面直接接收 NV12 两个平面，省去拆分色度的开销。硬解帧仍经系统内存传给界面并上传到显卡，尚未做到全链路零拷贝。
+
+如果共享失败或出现花屏，可在启动前设置环境变量，分别排查采集（`GOMEET_SCREEN_CAPTURE=compat`）、编码（`GOMEET_VIDEO_ENCODER=libx264`）和解码（`GOMEET_VIDEO_DECODER=software`）。移除变量后恢复自动探测。
 
 ## 音频与设置
 
@@ -96,6 +106,8 @@ cd gomeet
 ## 自行部署
 
 桌面端使用 [MyGo](https://github.com/egoist/mygo) 绘制界面，以 [Pion WebRTC](https://github.com/pion/webrtc) 传输 Opus 音频和 H.264 视频。GoMeet 服务器在内存中管理房间，转发信令和加密媒体包。客户端优先通过 QUIC 连接，入会时 UDP 不可用会尝试同一端口的 TCP/TLS。无需 Tailscale、Cloudflare Worker 或公共 STUN 服务。
+
+新版服务器与每个客户端分别协商协议，允许同一房间混用新旧客户端。`gomeet/2` 用二进制封装加密媒体，保留原有信令和加密方式。以 26 字符成员标识和 4096 字节密文为例，有序流中的一条记录从 5528 减至 4126 字节，不含底层传输开销。服务器为语音等实时小包单独排队，并为静音、停止共享等控制消息保留队列空间。
 
 ### 语音传输
 
@@ -134,9 +146,9 @@ sudo /usr/local/bin/gomeet-server -identity /etc/gomeet/server.json -client 203.
 | `internal/desktop` | 窗口、音频设置、资源和界面测试 |
 | `internal/meeting` | 会话、音视频传输、降噪、混音和播放缓冲 |
 | `internal/voice` | 个人语音特征、流式增强和可选的 OpenCL 推理 |
-| `internal/capture` | Windows Graphics Capture 与 Linux 桌面门户 |
+| `internal/capture` | Windows DXGI、Windows Graphics Capture 与 Linux 桌面门户 |
 | `internal/loopback` | Windows 进程回环和 Linux PipeWire 应用播放流 |
-| `internal/vcodec` | 摄像头输入和 FFmpeg 视频编解码 |
+| `internal/vcodec` | 摄像头输入、FFmpeg 和 GStreamer 视频编解码 |
 | `internal/relay` | 房间管理与加密连接 |
 | `cmd/gomeet-server` | 服务器入口和配置导出 |
 | `scripts` | 通用客户端构建和服务器安装 |
@@ -150,6 +162,14 @@ sudo /usr/local/bin/gomeet-server -identity /etc/gomeet/server.json -client 203.
 go vet ./...
 go test ./...
 go test -race ./...
+```
+
+以下基准分别测量合成画面的编码、解码和内存中的媒体封包收发，不包含网络往返与界面显示。硬件不可用时相应项目会跳过。Linux 上可运行 `GOMEET_TEST_GSTREAMER=1 go test -count=1 -v -run '^TestPipeWireProbe$' ./internal/vcodec`，验证 GStreamer 能否通过硬件探测。
+
+```sh
+go test -run '^$' -bench '^BenchmarkGPUEncode$' -benchtime=240x ./internal/vcodec
+go test -run '^$' -bench '^BenchmarkReceive$' -benchtime=1x ./internal/vcodec
+go test -run '^$' -bench '^BenchmarkMediaStream$' -benchmem ./internal/relay
 ```
 
 在装有 PipeWire 工具的 Linux 上可运行 `GOMEET_TEST_PIPEWIRE=1 go test -count=1 ./internal/loopback`，通过独立虚拟音频服务器验证进程排除。已安装 WirePlumber、PipeWire-Pulse 和 pacat 时，可额外设置 `GOMEET_TEST_PULSE=1` 验证多路播放流和端口重建。

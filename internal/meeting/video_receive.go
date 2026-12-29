@@ -16,6 +16,7 @@ import (
 // rate rather than posting a layout update for every decoded frame.
 type Picture struct {
 	latest  atomic.Pointer[image.RGBA]
+	nv12    atomic.Pointer[vcodec.NV12]
 	yuv     atomic.Pointer[image.YCbCr]
 	failed  atomic.Bool
 	ctx     context.Context
@@ -33,7 +34,13 @@ func NewPicture(initial *image.RGBA) *Picture {
 	return p
 }
 
-func (p *Picture) YUV() *image.YCbCr  { return p.yuv.Load() }
+func (p *Picture) NV12() *vcodec.NV12 { return p.nv12.Load() }
+func (p *Picture) YUV() *image.YCbCr {
+	if f := p.NV12(); f != nil {
+		return f.YCbCr()
+	}
+	return p.yuv.Load()
+}
 func (p *Picture) Frame() *image.RGBA { return p.latest.Load() }
 func (p *Picture) Failed() bool       { return p.failed.Load() }
 
@@ -43,11 +50,15 @@ func newDecoder(parent context.Context) *Picture {
 }
 
 func (p *Picture) decode() {
-	if err := vcodec.DecodeYUV(p.ctx, p.input, p.yuv.Store); err == nil || p.ctx.Err() != nil {
-		return
-	}
-	// Some minimal FFmpeg builds ship only the PAM encoder.
-	if p.YUV() != nil || (vcodec.Decode(p.ctx, p.input, p.latest.Store) != nil && p.ctx.Err() == nil) {
+	err := vcodec.DecodeVideo(p.ctx, p.input, p.nv12.Store, func(img *image.YCbCr) {
+		p.yuv.Store(img)
+		p.nv12.Store(nil)
+	}, func(img *image.RGBA) {
+		p.latest.Store(img)
+		p.yuv.Store(nil)
+		p.nv12.Store(nil)
+	})
+	if err != nil && p.ctx.Err() == nil {
 		p.failed.Store(true)
 	}
 }

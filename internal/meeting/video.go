@@ -290,14 +290,31 @@ func (r *room) stopVideo(kind int) error {
 }
 
 func (v *publisher) run(r *room) {
+	var direct capture.Direct
 	var frames chan *image.RGBA
+	var warning string
 	captureDone := make(chan error, 1)
-	if v.kind == screen {
+	input := r.session.capture
+	if v.kind == screen && input == nil {
+		var err error
+		direct, err = capture.OpenDirect(v.ctx, v.src)
+		if err != nil {
+			v.finish(r, err.Error())
+			return
+		}
+		if direct != nil {
+			defer direct.Close()
+		}
+		input = capture.Stream
+	}
+	// Keep one raw capture alive across encoder restarts, and only
+	// allocate its queue when the direct path is unavailable.
+	startFrames := func() {
 		frames = make(chan *image.RGBA, 1)
 		fps := options(screen, v.quality, 1, false).FPS
 		go func() {
 			var last time.Time
-			captureDone <- r.session.capture(v.ctx, v.src, fps, func(img *image.RGBA) {
+			captureDone <- input(v.ctx, v.src, fps, func(img *image.RGBA) {
 				if img == nil || v.ctx.Err() != nil {
 					return
 				}
@@ -325,7 +342,6 @@ func (v *publisher) run(r *room) {
 			stop()
 		}
 	}()
-	var warning string
 outer:
 	for {
 		select {
@@ -356,7 +372,7 @@ outer:
 			stop = cancel
 			encoderDone = make(chan error, 1)
 			go func(done chan error) {
-				done <- r.session.encode(child, opt, frames, func(unit []byte) {
+				emit := func(unit []byte) {
 					if child.Err() != nil {
 						return
 					}
@@ -373,10 +389,26 @@ outer:
 						v.pic.push(unit)
 					}
 					r.video[v.kind].send(child, &r.vq, unit)
-				})
+				}
+				// Resize waits for this worker before the next one starts.
+				if direct != nil && frames == nil {
+					err := direct.Encode(child, opt, emit)
+					if !errors.Is(err, capture.ErrFallback) || child.Err() != nil {
+						done <- err
+						return
+					}
+				}
+				if v.kind == screen && frames == nil {
+					startFrames()
+				}
+				done <- r.session.encode(child, opt, frames, emit)
 			}(encoderDone)
 		}
 	}
+	v.finish(r, warning)
+}
+
+func (v *publisher) finish(r *room, warning string) {
 	v.cancel()
 	r.session.enqueue(func(r *room) error {
 		if r.sources[v.kind] != v {

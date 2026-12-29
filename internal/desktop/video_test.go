@@ -11,6 +11,7 @@ import (
 
 	"github.com/ddy314/gomeet/internal/capture"
 	"github.com/ddy314/gomeet/internal/meeting"
+	"github.com/ddy314/gomeet/internal/vcodec"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -251,6 +252,7 @@ func TestScreenFullscreen(t *testing.T) {
 
 type testVideo struct{ yuv *image.YCbCr }
 
+func (*testVideo) NV12() *vcodec.NV12  { return nil }
 func (p *testVideo) YUV() *image.YCbCr { return p.yuv }
 func (*testVideo) Frame() *image.RGBA  { panic("unexpected RGBA fallback") }
 func (*testVideo) Failed() bool        { return false }
@@ -277,5 +279,51 @@ func TestPlayerYUV(t *testing.T) {
 	tt.Advance(100 * time.Millisecond)
 	if r, _, _, _ := tt.Image().At(160, 90).RGBA(); r > 10*257 {
 		t.Fatal("updated YUV was not displayed")
+	}
+}
+
+type testNV12 struct{ frame *vcodec.NV12 }
+
+func (p *testNV12) NV12() *vcodec.NV12 { return p.frame }
+func (*testNV12) YUV() *image.YCbCr    { panic("unexpected planar conversion") }
+func (*testNV12) Frame() *image.RGBA   { panic("unexpected RGBA conversion") }
+func (*testNV12) Failed() bool         { return false }
+
+func TestPlayerNV12(t *testing.T) {
+	solid := func(luma byte) *vcodec.NV12 {
+		return &vcodec.NV12{Width: 320, Height: 180, Y: bytes.Repeat([]byte{luma}, 320*180), UV: bytes.Repeat([]byte{128}, 320*90)}
+	}
+	src := &testNV12{solid(235)}
+	tt := ui.NewTester(func() { newPlayer(src).show(ui.Contain) }, 320, 180)
+	tt.Advance(time.Second)
+	if r, _, _, _ := tt.Image().At(160, 90).RGBA(); r < 245*257 {
+		t.Fatal("missing initial NV12 frame")
+	}
+	src.frame = solid(16)
+	tt.Advance(100 * time.Millisecond)
+	if r, _, _, _ := tt.Image().At(160, 90).RGBA(); r > 10*257 {
+		t.Fatal("missing updated NV12 frame")
+	}
+}
+
+// BenchmarkBitmapUpdateYUV measures only the CPU work of handing a frame
+// to MyGo. The renderer uploads the planes later.
+func BenchmarkBitmapUpdateYUV(b *testing.B) {
+	for _, format := range []ui.YUVFormat{ui.NV12, ui.I420} {
+		name := "NV12"
+		if format == ui.I420 {
+			name = "I420"
+		}
+		b.Run(name, func(b *testing.B) {
+			const w, h = 2560, 1440
+			img := ui.YUVImage{Format: format, Width: w, Height: h, Planes: [3][]byte{make([]byte, w*h), make([]byte, w*h/2), make([]byte, w*h/4)}, Strides: [3]int{w, w, w / 2}}
+			if format == ui.I420 {
+				img.Strides[1] = w / 2
+			}
+			bitmap := ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 1, 1)))
+			for b.Loop() {
+				bitmap.UpdateYUV(&img)
+			}
+		})
 	}
 }

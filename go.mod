@@ -5,6 +5,7 @@ go 1.27.3
 require (
 	github.com/ebitengine/purego v0.11.1
 	github.com/egoist/mygo v1.0.0-beta.18
+	github.com/godbus/dbus/v5 v5.2.2
 	github.com/intermernet/gominiaudio v0.0.5
 	github.com/pion/ice/v4 v4.4.11
 	github.com/pion/opus v0.2.0

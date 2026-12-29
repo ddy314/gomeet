@@ -10,6 +10,7 @@ import (
 
 	"github.com/ddy314/gomeet/internal/capture"
 	"github.com/ddy314/gomeet/internal/meeting"
+	"github.com/ddy314/gomeet/internal/vcodec"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
@@ -312,6 +313,7 @@ type player struct {
 }
 
 type videoSource interface {
+	NV12() *vcodec.NV12
 	YUV() *image.YCbCr
 	Frame() *image.RGBA
 	Failed() bool
@@ -319,10 +321,19 @@ type videoSource interface {
 
 func newPlayer(pic videoSource) *player {
 	p := &player{bitmap: ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 1, 1))), waiting: ui.NewSignal("正在连接视频…")}
+	var nv12 *vcodec.NV12
 	var yuv *image.YCbCr
 	var rgba *image.RGBA
 	update := func() bool {
-		if img := pic.YUV(); img != nil {
+		if frame := pic.NV12(); frame != nil {
+			if nv12 == frame {
+				return false
+			}
+			nv12, yuv, rgba = frame, nil, nil
+			p.bitmap.UpdateYUV(&ui.YUVImage{Format: ui.NV12, Width: frame.Width, Height: frame.Height, Matrix: ui.BT601,
+				Planes: [3][]byte{frame.Y, frame.UV}, Strides: [3]int{frame.Width, frame.Width}})
+		} else if img := pic.YUV(); img != nil {
+			nv12 = nil
 			if img == yuv {
 				return false
 			}
@@ -336,7 +347,7 @@ func newPlayer(pic videoSource) *player {
 			if img == nil || img == rgba {
 				return false
 			}
-			yuv, rgba = nil, img
+			nv12, yuv, rgba = nil, nil, img
 			p.bitmap.Update(img)
 		}
 		p.waiting.Set("")

@@ -12,7 +12,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/ddy314/gomeet/internal/capture"
 	"github.com/ddy314/gomeet/internal/loopback"
 	"github.com/ddy314/gomeet/internal/relay"
 	"github.com/ddy314/gomeet/internal/vcodec"
@@ -56,7 +55,7 @@ type Session struct {
 }
 
 func New() *Session {
-	return &Session{writeMedia: (*relay.Conn).Send, encode: vcodec.Encode, capture: capture.Stream, loopback: loopback.Stream, commands: make(chan func(*room) error, 16), done: make(chan struct{})}
+	return &Session{writeMedia: (*relay.Conn).Send, encode: vcodec.Encode, loopback: loopback.Stream, commands: make(chan func(*room) error, 16), done: make(chan struct{})}
 }
 
 // Keep changes ordered. Coalescing disable + enable into a single event

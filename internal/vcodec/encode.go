@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"image"
 	"io"
+	"os"
 	"runtime"
 	"strconv"
 	"strings"
@@ -19,6 +20,25 @@ type Options struct {
 	Width, Height, FPS, Bitrate int // output dimensions, frames/s and bits/s
 	Camera                      bool
 	CameraDevice, Encoder       string
+	gpuFilters                  bool // selected by the full pipeline probe
+}
+
+// PreferredEncoder reports the process-wide preference for capture paths
+// that can bypass FFmpeg. Explicit Options.Encoder values take precedence.
+func PreferredEncoder() string {
+	name := strings.ToLower(strings.TrimSpace(os.Getenv("GOMEET_VIDEO_ENCODER")))
+	if name == "" || !knownEncoder(name) {
+		return "auto"
+	}
+	return name
+}
+
+func knownEncoder(name string) bool {
+	switch name {
+	case "auto", "libx264", "h264_nvenc", "h264_qsv", "h264_amf", "h264_vaapi":
+		return true
+	}
+	return false
 }
 
 func (o *Options) normalize() error {
@@ -35,8 +55,10 @@ func (o *Options) normalize() error {
 		o.FPS < 1 || o.FPS > 120 || o.Bitrate < 1 || o.Bitrate > 250000000 {
 		return errors.New("invalid H.264 output dimensions, frame rate or bit rate")
 	}
-	switch o.Encoder {
-	case "", "auto", "libx264", "h264_nvenc", "h264_qsv", "h264_amf":
+	if o.Encoder == "" {
+		o.Encoder = PreferredEncoder()
+	}
+	if knownEncoder(o.Encoder) {
 		return nil
 	}
 	return fmt.Errorf("unknown H.264 encoder %q", o.Encoder)
@@ -56,17 +78,23 @@ func Encode(ctx context.Context, o Options, frames <-chan *image.RGBA, emit func
 		return errors.New("screen capture needs a frame stream")
 	}
 	auto := o.Encoder == "" || o.Encoder == "auto"
-	if auto {
-		o.Encoder = chooseEncoder(ctx, path, o)
-	}
+	o = chooseEncoder(ctx, path, o, o.Camera && frames == nil)
 	return encode(ctx, path, o, auto, frames, emit)
 }
 
 func encode(ctx context.Context, path string, o Options, auto bool, frames <-chan *image.RGBA, emit func([]byte)) error {
 	// Drivers can still reject a live session after a successful probe.
-	// Retry in software once, but respect an explicit encoder selection.
+	// Retry with CPU filters before abandoning the selected encoder.
+	// VA-API always needs an upload, even after software conversion.
 	fallback := func() bool {
-		if !auto || o.Encoder == "libx264" || ctx.Err() != nil {
+		if ctx.Err() != nil {
+			return false
+		}
+		if o.gpuFilters {
+			o.gpuFilters = false
+			return true
+		}
+		if !auto || o.Encoder == "libx264" {
 			return false
 		}
 		o.Encoder = "libx264"
@@ -74,8 +102,8 @@ func encode(ctx context.Context, path string, o Options, auto bool, frames <-cha
 	}
 	if frames == nil {
 		err := encodeCamera(ctx, path, o, emit)
-		if err != nil && fallback() {
-			return encodeCamera(ctx, path, o, emit)
+		for err != nil && fallback() {
+			err = encodeCamera(ctx, path, o, emit)
 		}
 		return err
 	}
@@ -83,9 +111,7 @@ func encode(ctx context.Context, path string, o Options, auto bool, frames <-cha
 	for first != nil {
 		size := first.Rect.Size()
 		latest := first
-		args := []string{"-loglevel", "error", "-filter_threads", "4", "-probesize", "32", "-analyzeduration", "1",
-			"-protocol_whitelist", "pipe", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", fmt.Sprintf("%dx%d", size.X, size.Y),
-			"-framerate", strconv.Itoa(o.FPS), "-use_wallclock_as_timestamps", "1", "-i", "pipe:0"}
+
 		feed := func(ctx context.Context, w io.Writer) error {
 			// Raw video has no in-band dimensions. Drain and reopen at a
 			// resize boundary, keeping the first frame of the new size.
@@ -99,7 +125,7 @@ func encode(ctx context.Context, path string, o Options, auto bool, frames <-cha
 			return nil
 		}
 		drain := func(r io.Reader) error { return readUnits(r, emit) }
-		if err := run(ctx, path, append(args, o.outputArgs(false)...), feed, drain); err != nil {
+		if err := run(ctx, path, o.rgbaArgs(size), feed, drain); err != nil {
 			if !fallback() {
 				return err
 			}
@@ -109,6 +135,13 @@ func encode(ctx context.Context, path string, o Options, auto bool, frames <-cha
 		}
 	}
 	return ctx.Err()
+}
+
+func (o Options) rgbaArgs(size image.Point) []string {
+	args := []string{"-loglevel", "error", "-filter_threads", "4", "-probesize", "32", "-analyzeduration", "1",
+		"-protocol_whitelist", "pipe", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", fmt.Sprintf("%dx%d", size.X, size.Y),
+		"-framerate", strconv.Itoa(o.FPS), "-use_wallclock_as_timestamps", "1", "-i", "pipe:0"}
+	return append(append(o.deviceArgs(), args...), o.outputArgs(false)...)
 }
 
 func nextFrame(ctx context.Context, frames <-chan *image.RGBA) *image.RGBA {
@@ -143,6 +176,9 @@ func writeFrame(w io.Writer, img *image.RGBA) error {
 }
 
 func (o Options) outputArgs(camera bool) []string {
+	if o.gpuFilters {
+		return o.filteredArgs(o.gpuScale(camera, false))
+	}
 	format := "yuv420p"
 	if o.Encoder != "libx264" {
 		format = "nv12"
@@ -154,13 +190,26 @@ func (o Options) outputArgs(camera bool) []string {
 		scale = fmt.Sprintf("fps=%d,", o.FPS) + scale + fmt.Sprintf(",pad=%d:%d:(ow-iw)/2:(oh-ih)/2", o.Width, o.Height)
 	}
 	scale += ",setsar=1,format=" + format
-	args := []string{"-map", "0:v:0", "-vf", scale, "-c:v", o.Encoder}
+	if o.Encoder == "h264_vaapi" {
+		scale += ",hwupload"
+	}
+	return o.filteredArgs(scale)
+}
+
+func (o Options) filteredArgs(scale string) []string {
+	return append([]string{"-map", "0:v:0", "-vf", scale}, o.codecArgs()...)
+}
+
+func (o Options) codecArgs() []string {
+	args := []string{"-c:v", o.Encoder}
 	args = append(args, passThrough()...)
 	switch o.Encoder {
 	case "libx264":
 		args = append(args, "-preset", "ultrafast", "-tune", "zerolatency", "-threads", "4", "-forced-idr", "1", "-x264-params", "aud=1:repeat-headers=1:scenecut=0")
 	case "h264_nvenc":
 		args = append(args, "-preset", "p3", "-tune", "ull", "-delay", "0", "-zerolatency", "1", "-forced-idr", "1", "-aud", "1")
+	case "h264_vaapi":
+		args = append(args, "-async_depth", "1", "-aud", "1")
 	case "h264_qsv":
 		args = append(args, "-preset", "veryfast", "-async_depth", "1", "-look_ahead", "0", "-forced_idr", "1", "-aud", "1")
 	case "h264_amf":
@@ -173,29 +222,19 @@ func (o Options) outputArgs(camera bool) []string {
 		"-b:v", bitrate, "-maxrate", bitrate, "-bufsize", strconv.Itoa(o.Bitrate/2), "-flush_packets", "1", "-f", "h264", "pipe:1")
 }
 
-// Probe an actual encode. FFmpeg can advertise hardware codecs even when
-// the required GPU or driver is unavailable. Check both IDRs for headers.
-func chooseEncoder(ctx context.Context, path string, o Options) string {
-	candidates := []string{"h264_nvenc", "h264_qsv"}
-	if runtime.GOOS == "windows" {
-		candidates = append(candidates, "h264_amf")
-	}
-	rate := o.FPS
-	o.FPS = 2 // short probe GOP, at the actual requested frame rate
-	for _, name := range candidates {
-		if ctx.Err() != nil {
+// The first frame and every forced IDR must allow a peer to join midstream.
+func independentUnit(unit []byte) bool {
+	var types uint32
+	for {
+		i := bytes.Index(unit, []byte{0, 0, 1})
+		if i < 0 || len(unit) < i+4 {
 			break
 		}
-		o.Encoder = name
-		probe, cancel := context.WithTimeout(ctx, 2*time.Second)
-		args := []string{"-loglevel", "error", "-filter_threads", "2", "-f", "lavfi", "-i", fmt.Sprintf("color=size=%dx%d:rate=%d", o.Width, o.Height, rate), "-frames:v", "3"}
-		data, err := command(probe, path, append(args, o.outputArgs(false)...)...).Output()
-		cancel()
-		if err == nil && validProbe(data) {
-			return name
-		}
+		types |= 1 << (unit[i+3] & 31)
+		unit = unit[i+4:]
 	}
-	return "libx264"
+	const key = 1<<9 | 1<<7 | 1<<8 | 1<<5
+	return types&key == key
 }
 
 func validProbe(data []byte) bool {
@@ -203,17 +242,7 @@ func validProbe(data []byte) bool {
 	valid := true
 	err := readUnits(bytes.NewReader(data), func(unit []byte) {
 		count++
-		var types uint32
-		for {
-			i := bytes.Index(unit, []byte{0, 0, 1})
-			if i < 0 || len(unit) < i+4 {
-				break
-			}
-			types |= 1 << (unit[i+3] & 31)
-			unit = unit[i+4:]
-		}
-		const key = 1<<9 | 1<<7 | 1<<8 | 1<<5
-		if count != 2 && types&key != key {
+		if count != 2 && !independentUnit(unit) {
 			valid = false
 		}
 	})
@@ -293,16 +322,35 @@ func encodeCamera(ctx context.Context, path string, o Options, emit func([]byte)
 	if format == "v4l2" {
 		modes = [][]string{append([]string{"-input_format", "mjpeg"}, requested...), requested, nil}
 	}
-	for _, mode := range modes {
-		args := []string{"-loglevel", "error", "-filter_threads", "4", "-f", format}
-		args = append(args, mode...)
-		args = append(args, "-i", device)
-		sent := false
-		err := run(ctx, path, append(args, o.outputArgs(true)...), nil, func(r io.Reader) error {
-			return readUnits(r, func(data []byte) { sent = true; emit(data) })
-		})
-		if mode == nil || sent || err == nil || ctx.Err() != nil {
-			return err
+	for i, mode := range modes {
+		// A compressed camera can decode directly to the encoder device.
+		// Retry the same MJPEG mode with software decode on unsupported
+		// profiles (particularly USB cameras producing 4:2:2 JPEG).
+		// With DirectShow the explicit mjpeg_cuvid decoder also requests
+		// MJPEG capture. The second attempt restores driver negotiation.
+		direct := i == 0 && o.gpuFilters && (format == "v4l2" || o.Encoder == "h264_nvenc")
+		for {
+			args := append(o.deviceArgs(), "-loglevel", "error", "-filter_threads", "4", "-f", format)
+			args = append(args, mode...)
+			var out []string
+			if direct {
+				args = append(args, o.mjpegArgs()...)
+				out = o.filteredArgs(o.gpuScale(true, true))
+			} else {
+				out = o.outputArgs(true)
+			}
+			args = append(args, "-i", device)
+			sent := false
+			err := run(ctx, path, append(args, out...), nil, func(r io.Reader) error {
+				return readUnits(r, func(data []byte) { sent = true; emit(data) })
+			})
+			if mode == nil || sent || err == nil || ctx.Err() != nil {
+				return err
+			}
+			if !direct {
+				break
+			}
+			direct = false
 		}
 	}
 	return nil
