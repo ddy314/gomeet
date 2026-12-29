@@ -3,8 +3,9 @@ package relaytest
 
 import (
 	"errors"
+	"math/rand/v2"
 	"net"
-	"strings"
+	"strconv"
 	"testing"
 
 	"github.com/ddy314/gomeet/internal/relay"
@@ -16,16 +17,19 @@ func Start(t *testing.T) relay.Endpoint {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The kernel picks an ephemeral TCP port without checking UDP use.
+	// A TCP ephemeral port can fall inside a UDP exclusion range on
+	// Windows. Retrying :0 can keep selecting adjacent unusable ports.
+	// If the first bind fails, try independent loopback-only ports
+	// below the Windows dynamic range. Both listeners must succeed.
 	var s *relay.Server
+	address := "127.0.0.1:0"
 	for range 8 {
-		s, err = relay.Listen("127.0.0.1:0", identity.TLS(), identity.Access)
-		// Windows reports WSAEADDRINUSE instead of EADDRINUSE. Retry
-		// the paired UDP listen on a fresh port on either platform.
+		s, err = relay.Listen(address, identity.TLS(), identity.Access)
 		var op *net.OpError
-		if !errors.As(err, &op) || op.Op != "listen" || !strings.HasPrefix(op.Net, "udp") {
+		if !errors.As(err, &op) || op.Op != "listen" {
 			break
 		}
+		address = "127.0.0.1:" + strconv.Itoa(16384+rand.IntN(32768))
 	}
 	if err != nil {
 		t.Fatal(err)
