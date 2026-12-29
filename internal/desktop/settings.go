@@ -1,8 +1,6 @@
 package desktop
 
 import (
-	"fmt"
-
 	"github.com/ddy314/gomeet/internal/meeting"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -16,7 +14,7 @@ const (
 
 func (a *app) settingsButton() {
 	ui.Button("").Label("设置").Tooltip("设置").OnClick(func() { a.settings.Set(generalTab) }).
-		Style(ghost, s.Width(40), s.Height(40), s.Padding(0)).Children(func() { icon(gear, 22) })
+		Style(iconButton).Children(func() { icon(gear, 22) })
 }
 
 // The dialog owns a single draft. Navigation and device refresh preserve
@@ -26,12 +24,12 @@ func (a *app) settingsPanel(initial string, panel ui.Element) {
 	msg := ui.NewSignal("")
 	p := a.preferences()
 	out, in := ui.NewSignal(p.Speaker), ui.NewSignal(p.Microphone)
-	output := ui.NewSignal(float64(p.Levels.Output.Percent()))
+	output := newPlayback(p.Levels)
 	input := ui.NewSignal(float64(p.Levels.Input.Percent()))
 	if session := a.session; session != nil {
 		// Preview changes without restarting either device or opening a muted mic.
 		ui.Effect(func() {
-			session.SetLevels(meeting.Levels{Input: meeting.AtPercent(int(input.Get())), Output: meeting.AtPercent(int(output.Get()))})
+			session.SetLevels(output.read(int(input.Get())))
 		})
 		ui.OnCleanup(func() { session.SetLevels(a.levels) })
 	}
@@ -44,7 +42,7 @@ func (a *app) settingsPanel(initial string, panel ui.Element) {
 		p.NoiseDisabled = !voice.noise.Peek()
 		p.Voice, p.VoiceEnabled = voice.profile.Peek(), voice.enabled.Peek()
 		p.VoiceGPU, p.VoiceSSM = voice.gpu.Peek(), voice.ssm.Peek()
-		p.Levels = meeting.Levels{Input: meeting.AtPercent(int(input.Peek())), Output: meeting.AtPercent(int(output.Peek()))}
+		p.Levels = ui.Untrack(func() meeting.Levels { return output.read(int(input.Peek())) })
 		p.General = generalOptions{StartUnmuted: !muted.Peek(), HideTimer: !timer.Peek(), ConfirmLeave: confirm.Peek()}
 		if err := a.save(p); err != nil {
 			msg.Set("无法保存设置，请检查配置目录权限")
@@ -61,21 +59,20 @@ func (a *app) settingsPanel(initial string, panel ui.Element) {
 		a.settings.Set("")
 	}
 
-	panel.Style(s.Width(736), s.Height(450), s.Direction(s.Horizontal), s.Align(s.Stretch), s.Padding(0), s.Gap(0), s.Radius(18), s.Background(surface), s.TextColor(foreground))
-	ui.Column().Style(s.Width(164), s.Background(s.Hex("#1a202c")), s.Radius(18, 0, 0, 18), s.Padding(26, 12), s.Gap(6)).Children(func() {
+	panel.Style(s.Width(744), s.Height(500), s.BorderWidth(0), s.Direction(s.Horizontal), s.Align(s.Stretch), s.Padding(0), s.Gap(0), s.Radius(28), s.Background(surface), s.TextColor(foreground))
+	ui.Column().Style(s.Width(176), s.NoShrink(true), s.Background(tile), s.Radius(28, 0, 0, 28), s.Padding(24, 12), s.Gap(4)).Children(func() {
 		ui.Text("设置").Style(s.FontWeight(s.Bold), s.FontSize(21), s.Margin(0, 14, 18, 14))
 		for _, item := range []struct {
 			title string
 			glyph *ui.SVG
-		}{{generalTab, gear}, {audioTab, mic}, {voiceTab, waveform}} {
-			ui.Button("").Label(item.title).OnClick(func() { tab.Set(item.title) }).Style(ghost, s.Justify(s.Start), s.Gap(12), s.Height(44), s.Radius(10),
-				s.FontSize(15), s.FontWeight(s.Medium), s.When(func() bool { return tab.Get() == item.title }, s.Background(s.Hex("#24395c")), s.TextColor(highlight))).
+		}{{generalTab, gear}, {audioTab, volumeIcon}, {voiceTab, waveform}} {
+			ui.Button("").Label(item.title).OnClick(func() { tab.Set(item.title) }).Style(ghost, s.Justify(s.Start), s.Gap(12), s.Height(52), s.Radius(26), s.Padding(0, 16),
+				s.FontSize(15), s.FontWeight(s.Medium), s.When(func() bool { return tab.Get() == item.title }, s.Background(secondaryContainer), s.TextColor(onSecondaryContainer))).
 				Children(func() { icon(item.glyph, 18); ui.Text(item.title) })
 		}
 	})
 	ui.Box().Style(s.Width(1), s.Background(line))
-	ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Padding(27, 28, 22, 28), s.Gap(14),
-		s.When(func() bool { return tab.Get() == voiceTab }, s.Gap(9))).Children(func() {
+	ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Padding(20, 24, 16, 24), s.Gap(9)).Children(func() {
 		ui.Dynamic(func() {
 			switch tab.Get() {
 			case generalTab:
@@ -94,41 +91,48 @@ func (a *app) settingsPanel(initial string, panel ui.Element) {
 		ui.Row().Style(s.Gap(10)).Children(func() {
 			ui.Text(msg).Style(s.FontSize(13), s.TextColor(danger), s.Grow(1))
 			ui.Button("取消").Style(ghost, s.Height(40), s.FontSize(14)).OnClick(func() { a.settings.Set("") })
-			ui.Button("保存").Style(primary, s.Height(40), s.FontSize(14), s.Width(86)).Disabled(voice.recording).OnClick(save)
+			ui.Button("保存").Style(primary, s.Height(40), s.FontSize(14), s.Width(88)).Disabled(voice.recording).OnClick(save)
 		})
 	})
 }
 
 func settingsTitle(title string) {
-	ui.Text(title).Style(s.FontSize(21), s.FontWeight(s.Bold), s.Margin(0, 0, 9, 0))
+	ui.Text(title).Style(s.Height(40), s.FontSize(22), s.FontWeight(s.Medium))
 }
 
 func preference(title, help string, value *ui.Signal[bool]) ui.Element {
-	return ui.Row().Style(s.Height(66), s.Gap(12)).Children(func() {
+	return ui.Row().Style(s.Height(64), s.Gap(12)).Children(func() {
 		ui.Column().Style(s.Grow(1), s.Gap(5)).Children(func() {
-			ui.Text(title).Style(s.FontWeight(s.Semibold))
+			ui.Text(title).Style(s.FontSize(16), s.FontWeight(s.Medium))
 			ui.Text(help).Style(s.FontSize(14), s.TextColor(light))
 		})
-		ui.Switch(value, "").Label(title)
+		toggleSwitch(value, title)
 	})
 }
 
-func (a *app) audioSection(out, in *ui.Signal[string], output, input *ui.Signal[float64], voice voiceDraft) {
+func (a *app) audioSection(out, in *ui.Signal[string], output playbackDraft, input *ui.Signal[float64], voice voiceDraft) {
 	refresh := ui.NewSignal(0)
-	ui.Row().Style(s.Height(34)).Children(func() {
-		ui.Text("音频设置").Style(s.FontSize(21), s.FontWeight(s.Bold))
+	ui.Row().Style(s.Height(40), s.Gap(4)).Children(func() {
+		settingsTitle("音频设置")
 		ui.Spacer()
-		ui.Button("重置音量").Style(ghost, s.FontSize(14), s.Height(34), s.Padding(0, 10), s.TextColor(highlight)).OnClick(func() { output.Set(100); input.Set(100) })
-		ui.Button("刷新设备").Style(ghost, s.FontSize(14), s.Height(34), s.Padding(0, 10), s.TextColor(highlight)).OnClick(func() { refresh.Set(refresh.Peek() + 1) })
+		ui.Button("重置音量").Style(textAction).OnClick(func() { output.master.Set(100); output.resetBalance(); input.Set(100) })
+		action("刷新设备", refreshIcon, textAction, func() { refresh.Set(refresh.Peek() + 1) })
 	})
 	ui.Dynamic(func() {
 		refresh.Get()
 		a.withDevices(func(list meeting.Devices) {
-			deviceVolume("扬声器", "输出音量", out, list.Speakers, output)
-			deviceVolume("麦克风", "输入音量", in, list.Microphones, input)
+			ui.Column().Style(s.Background(tile), s.Padding(10, 16, 8, 16), s.Radius(16), s.Gap(2)).Children(func() {
+				deviceSelect("扬声器", out, list.Speakers)
+				volumeRow(volumeIcon, "输出音量", output.master)
+				output.balance()
+			})
+			ui.Column().Style(s.Background(tile), s.Padding(10, 16, 8, 16), s.Radius(16), s.Gap(2)).Children(func() {
+				deviceSelect("麦克风", in, list.Microphones)
+				volumeRow(mic, "输入音量", input)
+			})
 		})
 	})
-	ui.Row().Style(s.Gap(10), s.Height(28)).Children(func() {
+	ui.Row().Style(s.Gap(12), s.Height(44), s.Padding(0, 8, 0, 16)).Children(func() {
 		ui.Text("麦克风降噪").Style(s.FontWeight(s.Medium))
 		ui.Text(func() string {
 			if voice.enabled.Get() {
@@ -140,17 +144,6 @@ func (a *app) audioSection(out, in *ui.Signal[string], output, input *ui.Signal[
 			return "开启后使用通用降噪"
 		}).Style(s.TextColor(light), s.FontSize(13))
 		ui.Spacer()
-		ui.Switch(voice.noise, "").Label("麦克风降噪")
-	})
-}
-
-func deviceVolume(title, label string, device *ui.Signal[string], list []meeting.Device, level *ui.Signal[float64]) {
-	ui.Column().Style(s.Gap(7)).Children(func() {
-		deviceSelect(title, device, list)
-		ui.Row().Style(s.Gap(14), s.Height(25)).Children(func() {
-			ui.Text(label).Style(s.FontSize(14), s.TextColor(light))
-			ui.StepSlider(level, 0, 200, 1).Label("调节" + label).Style(s.Grow(1))
-			ui.Text(func() string { return fmt.Sprintf("%.0f%%", level.Get()) }).Style(s.Width(47), s.FontWeight(s.Medium), s.TextAlign(s.End), s.TextColor(highlight))
-		})
+		toggleSwitch(voice.noise, "麦克风降噪")
 	})
 }

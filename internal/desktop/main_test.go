@@ -343,3 +343,72 @@ func TestVolumeControls(t *testing.T) {
 		t.Fatal("failed to reset")
 	}
 }
+
+// Receive volume previews locally, persists on dismiss and never changes
+// the input level. Settings has separate save/cancel semantics.
+func TestPlaybackVolume(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settings.json")
+	base := meeting.Levels{Input: meeting.AtPercent(70), Output: meeting.AtPercent(85), Voices: meeting.AtPercent(60), Shared: meeting.AtPercent(150)}
+	a := newApp(preferences{Name: "小夏", Levels: base}, path)
+	a.listDevices = testDevices
+	a.state.Set(&meeting.State{Self: meeting.Participant{Member: meeting.Member{ID: "a", Name: "小夏", Muted: true}}, Invite: meeting.Invite{Code: "123456789"}, Others: []meeting.Participant{{Member: meeting.Member{ID: "b", Name: "林溪"}, Speaking: true, Status: meeting.Connected}}})
+	a.inCall.Set(true)
+	a.started = time.Now()
+	a.now.Set(a.started)
+	a.session = meeting.New()
+	tt := ui.NewTester(a.view, 800, 560)
+	tt.Advance(time.Second)
+	click(t, tt, "音量")
+	waitText(t, tt, "播放音量")
+	waitText(t, tt, "150%")
+	waitText(t, tt, "60%")
+	if tt.HasText("输入音量") || tt.HasText("输出音量") {
+		t.Fatal("the call mixer should only show two receive levels")
+	}
+	shot(t, tt, "volume-compact-popup")
+	tt.Resize(1056, 664)
+	tt.Advance(250 * time.Millisecond)
+	shot(t, tt, "volume")
+	adjust := func(label string, key ui.Key) {
+		t.Helper()
+		if err := tt.Focus("调节" + label); err != nil {
+			t.Fatal(err)
+		}
+		tt.Key(0, key)
+		tt.Frame()
+	}
+	adjust("会议人声", ui.KeyHome)
+	adjust("共享声音", ui.KeyEnd)
+	want := base
+	want.Voices = meeting.AtPercent(0)
+	want.Shared = meeting.AtPercent(200)
+	if a.levels != want {
+		t.Fatalf("live balance %+v", a.levels)
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Advance(300 * time.Millisecond)
+	if tt.HasText("播放音量") || loadPreferences(path).Levels != want {
+		t.Fatalf("close/save failed: %+v", loadPreferences(path).Levels)
+	}
+	click(t, tt, "设置")
+	click(t, tt, "音频")
+	waitText(t, tt, "200%")
+	adjust("共享声音", ui.KeyHome)
+	click(t, tt, "取消")
+	if a.levels != want || loadPreferences(path).Levels != want {
+		t.Fatal("cancel changed balance")
+	}
+	click(t, tt, "音量")
+	click(t, tt, "重置音量")
+	if a.levels != (meeting.Levels{Input: base.Input, Output: base.Output}) {
+		t.Fatalf("reset changed input or master: %+v", a.levels)
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Advance(300 * time.Millisecond)
+	if loadPreferences(path).Levels != a.levels {
+		t.Fatal("reset not saved")
+	}
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Fatal(u)
+	}
+}

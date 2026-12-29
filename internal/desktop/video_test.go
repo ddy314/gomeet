@@ -31,6 +31,18 @@ func TestShareUI(t *testing.T) {
 	click(t, tt, "共享屏幕")
 	waitText(t, tt, "整个屏幕")
 	shot(t, tt, "share")
+	const normal, detail = "高清 1080p · 60 帧", "精细 1440p · 60 帧"
+	if !tt.Checked(normal) {
+		t.Fatal("expected 1080p default")
+	}
+	click(t, tt, detail)
+	if !tt.Checked(detail) || tt.Checked(normal) {
+		t.Fatal("quality selection did not move")
+	}
+	tt.Key(0, ui.KeyLeft)
+	if !tt.Checked(normal) {
+		t.Fatal("keyboard quality change failed")
+	}
 	click(t, tt, "共享电脑音频")
 	shot(t, tt, "sound-on")
 	click(t, tt, "取消")

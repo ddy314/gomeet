@@ -30,27 +30,61 @@ var (
 	users      = symbol(`<circle cx="9" cy="8" r="3.5"/><path d="M2 20v-1a7 5 0 0 1 14 0v1M16 5a3.5 3.5 0 0 1 0 6.5M18 14q4 1 4 6"/>`)
 	copyIcon   = symbol(`<rect x="8" y="8" width="13" height="13" rx="3"/><path d="M16 5a2 2 0 0 0-2-2H6a3 3 0 0 0-3 3v8a2 2 0 0 0 2 2"/>`)
 
-	dark       = s.Hex("#131821")
-	tile       = s.Hex("#242c3c")
-	surface    = s.Hex("#202736")
-	raised     = s.Hex("#30394b")
-	hover      = s.Hex("#39455b")
-	light      = s.Hex("#c1cada")
-	foreground = s.Hex("#edf1f8")
-	highlight  = s.Hex("#91bbff")
-	mint       = s.Hex("#56dbac")
-	blue       = s.Hex("#2266ed")
-	blueHover  = s.Hex("#1658d9")
-	blueDown   = s.Hex("#104bc3")
-	line       = s.Hex("#404c60")
-	white      = s.Hex("#fff")
-	danger     = s.Hex("#ffaeb0")
+	volumeIcon  = symbol(`<path d="M3 9v6h4l5 4V5L7 9zM16 8a6 6 0 0 1 0 8m3-11a10 10 0 0 1 0 14"/>`)
+	enterIcon   = symbol(`<path d="M4 12h14m-5-5 5 5-5 5M20 5v14"/>`)
+	refreshIcon = symbol(`<path d="M20 4v6h-6M4 20v-6h6M5 9a8 8 0 0 1 14-2l1 3M4 14l1 3a8 8 0 0 0 14-2"/>`)
+
+	// Material 3 dark color roles. Elevation changes the surface tone,
+	// keeping the background, controls and modal layers distinct.
+	dark                 = s.Hex("#101318")
+	low                  = s.Hex("#191c22")
+	tile                 = s.Hex("#1d2027")
+	surface              = s.Hex("#272a31")
+	raised               = s.Hex("#32353d")
+	hover                = s.Hex("#3c404b")
+	light                = s.Hex("#c2c6d1")
+	foreground           = s.Hex("#e2e5ed")
+	highlight            = s.Hex("#afc6ff")
+	onPrimary            = s.Hex("#002e68")
+	secondaryContainer   = s.Hex("#3e475d")
+	onSecondaryContainer = s.Hex("#dae2ff")
+	mint                 = s.Hex("#8bd6c1")
+	mintContainer        = s.Hex("#164e43")
+	line                 = s.Hex("#424752")
+	outline              = s.Hex("#8e929e")
+	white                = s.Hex("#fff")
+	danger               = s.Hex("#ffb4ab")
+	dangerContainer      = s.Hex("#713333")
+	onDanger             = s.Hex("#5f1415")
+
 	page       = s.Of(s.Width(s.Fill), s.Height(s.Fill))
-	button     = s.Of(s.Height(48), s.Padding(0, 16), s.Gap(8), s.Radius(11), s.BorderWidth(0), s.FontSize(16), s.FontWeight(s.Semibold), s.Justify(s.Center))
-	primary    = s.Of(button, s.Background(blue), s.TextColor(white), s.Hover(s.Background(blueHover)), s.Pressed(s.Background(blueDown)))
-	subtle     = s.Of(button, s.Background(s.Hex("#223758")), s.TextColor(highlight), s.Hover(s.Background(s.Hex("#2b456e"))), s.Pressed(s.Background(raised)))
+	button     = s.Of(s.Height(48), s.Padding(0, 20), s.Gap(8), s.Radius(24), s.BorderWidth(0), s.FontSize(15), s.FontWeight(s.Medium), s.Justify(s.Center))
+	primary    = s.Of(button, s.Background(highlight), s.TextColor(onPrimary), s.Hover(s.Background(s.Hex("#c1d4ff"))), s.Pressed(s.Background(s.Hex("#96b5fa"))))
+	subtle     = s.Of(button, s.Background(secondaryContainer), s.TextColor(onSecondaryContainer), s.Hover(s.Background(s.Hex("#4d5870"))), s.Pressed(s.Background(s.Hex("#545f78"))))
 	ghost      = s.Of(button, s.Background(s.Transparent), s.TextColor(light), s.Hover(s.Background(hover)), s.Pressed(s.Background(line)))
+	textAction = s.Of(ghost, s.Height(40), s.Padding(0, 14), s.FontSize(14), s.TextColor(highlight))
+	iconButton = s.Of(ghost, s.Width(48), s.Height(48), s.Padding(0))
+	dialog     = s.Of(s.Background(surface), s.TextColor(foreground), s.BorderWidth(0), s.Radius(28), s.Padding(24), s.Gap(20))
 )
+
+func toggleSwitch(on *ui.Signal[bool], name string) ui.Element {
+	// Keep native keyboard, switch role, checked state and focus handling.
+	x := ui.AnimateTo(func() float32 {
+		if on.Get() {
+			return 20
+		}
+		return 0
+	}, ui.Snappy)
+	el := ui.SwitchBase(on).Label(name).Style(s.Width(52), s.Height(44), s.Radius(22), s.NoShrink(true), s.Justify(s.Center), s.Align(s.Center))
+	el.Children(func() {
+		ui.Box().Style(s.Width(52), s.Height(32), s.Radius(16), s.BorderWidth(2), s.BorderColor(outline), s.Background(raised),
+			s.When(on, s.Background(highlight), s.BorderColor(highlight))).Children(func() {
+			ui.Box().Style(s.Position(s.Absolute), s.Left(6), s.Top(6), s.Width(16), s.Height(16), s.Radius(12), s.Background(light),
+				s.When(on, s.Left(2), s.Top(2), s.Width(24), s.Height(24), s.Background(onPrimary)), ui.LivePose(ui.AnimatedPose{X: x}))
+		})
+	})
+	return el
+}
 
 func icon(image *ui.SVG, size int) {
 	ui.Icon(image).Style(s.Width(size), s.Height(size))
@@ -58,8 +92,8 @@ func icon(image *ui.SVG, size int) {
 
 func brand(color s.Color) {
 	ui.Row().Style(s.Gap(10)).Children(func() {
-		ui.Image(logo).Style(s.Width(37), s.Height(37))
-		ui.Text("GoMeet").Style(s.FontWeight(s.Bold), s.FontSize(24), s.LetterSpacing(-.65), s.TextColor(color))
+		ui.Image(logo).Style(s.Width(34), s.Height(34))
+		ui.Text("GoMeet").Style(s.FontWeight(s.Semibold), s.FontSize(22), s.LetterSpacing(-.65), s.TextColor(color))
 	})
 }
 
@@ -75,11 +109,15 @@ func action(name string, image *ui.SVG, style s.Attr, click func()) ui.Element {
 }
 
 func field(value *ui.Signal[string], name, placeholder string, image *ui.SVG, enter func()) {
-	ui.Row().Style(s.Gap(10), s.Height(48), s.Padding(0, 14), s.Radius(11), s.TextColor(light),
-		s.Background(surface), s.BorderWidth(1), s.BorderColor(line),
-		s.Hover(s.BorderColor(s.Hex("#64748e"))), s.FocusWithin(s.BorderColor(blue), s.BorderWidth(2), s.Padding(0, 13))).Children(func() {
-		icon(image, 19)
-		ui.TextInput(value).OnSubmit(enter).Label(name).Placeholder(placeholder).
-			Style(s.Grow(1), s.MinWidth(0), s.Height(42), s.FontSize(15), s.TextColor(foreground), s.Background(surface), s.BorderWidth(0), s.Padding(0), s.Focused(s.BorderWidth(0)))
+	// Permanent labels keep the purpose visible for filled and autofilled fields.
+	ui.Column().Style(s.Gap(6)).Children(func() {
+		ui.Text(name).Style(s.FontSize(14), s.TextColor(light), s.FontWeight(s.Medium), s.Margin(0, 0, 0, 2))
+		ui.Row().Style(s.Gap(12), s.Height(52), s.Padding(0, 16), s.Radius(8), s.TextColor(light),
+			s.Background(dark), s.BorderWidth(1), s.BorderColor(outline),
+			s.Hover(s.BorderColor(foreground)), s.FocusWithin(s.TextColor(highlight), s.BorderColor(highlight), s.BorderWidth(2), s.Padding(0, 15))).Children(func() {
+			icon(image, 20)
+			ui.TextInput(value).OnSubmit(enter).Label(name).Placeholder(placeholder).
+				Style(s.Grow(1), s.MinWidth(0), s.Height(44), s.FontSize(16), s.TextColor(foreground), s.Background(dark), s.BorderWidth(0), s.Padding(0), s.Focused(s.BorderWidth(0)))
+		})
 	})
 }

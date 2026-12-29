@@ -13,7 +13,7 @@ import (
 var (
 	waveform    = symbol(`<path d="M2 10v4M6 6v12M10 2v20M14 7v10M18 4v16M22 9v6"/>`)
 	lock        = symbol(`<rect x="4" y="10" width="16" height="12" rx="3"/><path d="M7 10V7a5 5 0 0 1 10 0v3M12 15v2"/>`)
-	voiceButton = s.Of(s.Height(34), s.Padding(0, 12), s.Radius(8), s.FontSize(14))
+	voiceButton = s.Of(s.Height(34), s.Padding(0, 12), s.Radius(20), s.FontSize(14))
 )
 
 type voiceDraft struct {
@@ -105,16 +105,16 @@ func (a *app) voiceSection(d voiceDraft, input *ui.Signal[string]) {
 		d.enabled.Set(false)
 	}
 
-	ui.Column().Style(s.Gap(9)).Children(func() {
-		ui.Row().Style(s.Gap(10), s.Height(30)).Children(func() {
-			ui.Text(voiceTab).Style(s.FontSize(21), s.FontWeight(s.Bold))
-			ui.Text("实验性").Style(s.FontSize(12), s.TextColor(highlight), s.Background(s.Hex("#293f61")), s.Radius(6), s.Padding(3, 7))
+	ui.Column().Style(s.Gap(12)).Children(func() {
+		ui.Row().Style(s.Gap(10), s.Height(40)).Children(func() {
+			settingsTitle(voiceTab)
+			ui.Text("实验性").Style(s.FontSize(12), s.TextColor(highlight), s.Background(secondaryContainer), s.Radius(8), s.Padding(3, 7))
 			ui.Show(func() bool { return !a.inCall.Get() }, func() {
 				ui.Spacer()
 				ui.Text("使用「音频」中选择的麦克风").Style(s.TextColor(light), s.FontSize(13))
 			})
 		})
-		ui.Column().Style(s.Background(s.Hex("#182130")), s.Padding(8, 16), s.Radius(12), s.Gap(4)).Children(func() {
+		ui.Column().Style(s.Background(tile), s.Padding(12, 16), s.Radius(16), s.Gap(6)).Children(func() {
 			ui.Dynamic(func() {
 				if d.recording.Get() {
 					voiceProgress(progress, finish, stop)
@@ -169,12 +169,12 @@ func (a *app) voiceSection(d voiceDraft, input *ui.Signal[string]) {
 				})
 			})
 		})
-		option := s.Of(s.Height(44), s.Disabled(s.Opacity(.78)))
-		preference("个人语音增强", "开启后自动降噪并突出你的声音，关闭后保留通用降噪。", d.enabled).
+		option := s.Of(s.Height(50), s.Disabled(s.Opacity(.78)))
+		preference("个人语音增强", "根据录入的声音特征，突出你的声音。", d.enabled).
 			Style(option).Disabled(func() bool { return d.profile.Get() == nil || d.recording.Get() })
-		preference("SSM 流式增强（实验性）", "降噪时参考此前的语音，实时调整各频段的音量和相位。", d.ssm).
+		preference("SSM 流式增强（实验性）", "结合前面的语音，减弱背景噪声和其他人声。", d.ssm).
 			Style(option).Disabled(d.recording)
-		preference("GPU 加速", "加速通用降噪和个人增强，OpenCL 不可用时自动使用 CPU。", d.gpu).
+		preference("GPU 加速", "使用 OpenCL 处理声音，显卡不可用时自动切回 CPU。", d.gpu).
 			Style(option).Disabled(d.recording)
 	})
 }
@@ -218,7 +218,7 @@ func voiceProgress(progress *ui.Signal[meeting.EnrollProgress], finish chan<- st
 	}
 	ui.Column().Style(s.Height(47), s.Justify(s.Center), s.Gap(3)).Children(func() {
 		for line := range 2 {
-			ui.Text(func() string { return readingPrompts[current()][line] }).Style(s.FontSize(16))
+			ui.Text(func() string { return readingPrompts[current()][line] }).Style(s.FontSize(15))
 		}
 	})
 	ui.Row().Style(s.Gap(10), s.TextColor(light), s.FontSize(13)).Children(func() {

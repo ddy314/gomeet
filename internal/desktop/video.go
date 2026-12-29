@@ -40,7 +40,7 @@ func (a *app) videoControls(open *ui.Signal[bool]) {
 		return "共享屏幕"
 	}
 	style := s.Of(control, s.Width(128), s.Padding(0, 10))
-	ui.Button("").Label(camLabel).Style(style, s.When(cam, s.Background(s.Hex("#1e4848")), s.TextColor(mint))).OnClick(func() {
+	ui.Button("").Label(camLabel).Style(style, s.When(cam, s.Background(mintContainer), s.TextColor(mint))).OnClick(func() {
 		if a.session != nil {
 			a.session.Camera(!cam())
 		}
@@ -48,7 +48,7 @@ func (a *app) videoControls(open *ui.Signal[bool]) {
 		ui.Show(cam, func() { icon(videoIcon, 19) }, func() { icon(videoOff, 19) })
 		ui.Text(camLabel)
 	})
-	ui.Button("").Label(shareLabel).Style(style, s.TextColor(mint), s.When(sharing, s.Background(s.Hex("#56313e")), s.TextColor(s.Hex("#ffb0b8")))).OnClick(func() {
+	ui.Button("").Label(shareLabel).Style(style, subtle, s.When(sharing, s.Background(dangerContainer), s.TextColor(danger))).OnClick(func() {
 		if sharing() {
 			if a.session != nil {
 				a.session.StopShare()
@@ -67,8 +67,7 @@ func (a *app) sharePanel(open *ui.Signal[bool], panel ui.Element) {
 	sources := ui.NewSignal[*[]capture.Source](nil)
 	warning := ui.NewSignal("")
 	sound := ui.NewSignal(false)
-	quality := ui.NewSignal("高清 · 1080p 60 帧")
-	qualities := []string{quality.Peek(), "流畅 · 720p 30 帧", "精细 · 1440p 60 帧"}
+	quality := ui.NewSignal(meeting.FullHD)
 	ctx, cancel := context.WithCancel(context.Background())
 	ui.OnCleanup(cancel)
 	view := ui.Current()
@@ -85,10 +84,10 @@ func (a *app) sharePanel(open *ui.Signal[bool], panel ui.Element) {
 			sources.Set(&list)
 		})
 	}()
-	panel.Style(s.Width(510), s.Background(surface), s.Radius(19), s.Padding(26), s.Gap(14))
+	panel.Style(dialog, s.Width(520))
 	ui.Row().Style(s.Gap(12)).Children(func() {
-		ui.Icon(screenIcon).Style(s.Width(24), s.Height(24), s.TextColor(mint))
-		ui.Text("共享屏幕").Style(s.FontWeight(s.Bold), s.FontSize(21))
+		ui.Icon(screenIcon).Style(s.Width(24), s.Height(24), s.TextColor(highlight))
+		ui.Text("共享屏幕").Style(s.FontWeight(s.Medium), s.FontSize(24))
 	})
 	ui.Dynamic(func() {
 		if msg := warning.Get(); msg != "" {
@@ -105,66 +104,87 @@ func (a *app) sharePanel(open *ui.Signal[bool], panel ui.Element) {
 			ids[i] = strconv.Itoa(i)
 		}
 		ui.Column().Style(s.Gap(8)).Children(func() {
-			ui.Text("共享内容").Style(s.FontWeight(s.Semibold))
-			ui.SelectNamed(selected, ids, func(id string) string { i, _ := strconv.Atoi(id); return (*choices)[i].Name }).Label("共享内容").Style(s.Width(s.Fill), s.Height(40))
+			ui.Text("共享内容").Style(s.TextColor(light), s.FontSize(14))
+			ui.SelectNamed(selected, ids, func(id string) string { i, _ := strconv.Atoi(id); return (*choices)[i].Name }).Label("共享内容").Style(s.Width(s.Fill), s.Height(44), s.Radius(8), s.BorderColor(outline))
 			if runtime.GOOS == "linux" {
-				ui.Text("下一步在系统窗口中选择具体的屏幕或窗口。").Style(s.FontSize(13), s.TextColor(light))
+				ui.Text("开始共享后，在系统弹窗里选择屏幕或窗口。").Style(s.FontSize(13), s.TextColor(light))
 			}
 		})
 	})
 	ui.Column().Style(s.Gap(8)).Children(func() {
-		ui.Text("画质").Style(s.FontWeight(s.Semibold))
-		ui.SelectNamed(quality, qualities, func(s string) string { return s }).Label("画质").Style(s.Width(s.Fill), s.Height(40))
+		ui.Text("画质").Style(s.TextColor(light), s.FontSize(14))
+		qualitySelector(quality)
 	})
 	ui.Row().Style(s.Gap(12), s.Background(tile), s.Padding(14), s.Radius(12)).Children(func() {
 		ui.Column().Style(s.Grow(1), s.Gap(5)).Children(func() {
 			ui.Text("共享电脑音频").Style(s.FontWeight(s.Semibold))
-			hint := "包括其他窗口的播放声。排除本次会议，麦克风单独控制。"
+			hint := "仅共享其他应用的声音，不含会议和麦克风。"
 			if a.audio.Peek().Disabled {
 				hint = "电脑音频已停用。请先在麦克风菜单中启用。"
 			}
 			ui.Text(hint).Style(s.FontSize(13), s.TextColor(light))
 		})
 		if !a.audio.Peek().Disabled {
-			ui.Switch(sound, "").Label("共享电脑音频")
+			toggleSwitch(sound, "共享电脑音频")
 		}
 	})
 	ui.Row().Style(s.Justify(s.End), s.Gap(10), s.Margin(4, 0, 0, 0)).Children(func() {
-		ui.Button("取消").Style(ghost, s.Height(42)).OnClick(func() { open.Set(false) })
-		ui.Button("开始共享").Style(primary, s.Height(42)).OnClick(func() {
+		ui.Button("取消").Style(textAction).OnClick(func() { open.Set(false) })
+		ui.Button("开始共享").Style(primary, s.Height(40)).Disabled(func() bool { return sources.Get() == nil }).OnClick(func() {
 			list := sources.Peek()
 			idx, err := strconv.Atoi(selected.Peek())
 			if list == nil || err != nil || idx < 0 || idx >= len(*list) || a.session == nil {
 				return
 			}
-			for i, q := range qualities {
-				if q == quality.Peek() {
-					a.session.Share((*list)[idx], meeting.Quality(i), sound.Peek())
-					open.Set(false)
-					return
-				}
-			}
+			a.session.Share((*list)[idx], quality.Peek(), sound.Peek())
+			open.Set(false)
 		})
 	})
 }
 
-func (a *app) sharingBar(self meeting.Participant) {
-	ui.Row().Style(s.Height(42), s.Background(s.Hex("#183c3b")), s.Padding(0, 16), s.Radius(11), s.Gap(10), s.Margin(0, 0, 10, 0)).Children(func() {
+func qualitySelector(value *ui.Signal[meeting.Quality]) {
+	ui.RadioGroup(func() {
+		for i, opt := range []struct {
+			q             meeting.Quality
+			title, detail string
+		}{{meeting.Smooth, "流畅", "720p · 30 帧"}, {meeting.FullHD, "高清", "1080p · 60 帧"}, {meeting.HighDetail, "精细", "1440p · 60 帧"}} {
+			if i > 0 {
+				ui.Box().Style(s.Width(1), s.Background(outline))
+			}
+			active := func() bool { return value.Get() == opt.q }
+			ui.RadioBase(value, opt.q).Label(opt.title+" "+opt.detail).Style(
+				ghost, s.Align(s.Center), s.Grow(1), s.Width(0), s.Height(56), s.Radius(0), s.Padding(0), s.FontSize(14),
+				s.When(i == 0, s.Radius(28, 0, 0, 28)), s.When(i == 2, s.Radius(0, 28, 28, 0)),
+				s.When(active, s.Background(secondaryContainer), s.TextColor(onSecondaryContainer))).Children(func() {
+				ui.Column().Style(s.Align(s.Center), s.Gap(2)).Children(func() {
+					ui.Row().Style(s.Gap(4)).Children(func() {
+						ui.Show(active, func() { icon(check, 16) })
+						ui.Text(opt.title)
+					})
+					ui.Text(opt.detail).Style(s.FontSize(12), s.FontWeight(s.Regular))
+				})
+			})
+		}
+	}).Label("画质").Style(s.Direction(s.Horizontal), s.Gap(0), s.Height(58), s.Radius(29), s.BorderWidth(1), s.BorderColor(outline), s.Align(s.Stretch))
+}
+
+func (a *app) sharingBar(pending, computerSound, disabled bool) {
+	ui.Row().Style(s.Height(48), s.Background(mintContainer), s.TextColor(mint), s.Padding(0, 16), s.Radius(11), s.Gap(10), s.Margin(0, 0, 10, 0)).Children(func() {
 		icon(screenIcon, 18)
-		if self.ScreenPending {
+		if pending {
 			ui.Text("正在准备共享…").Style(s.TextColor(mint), s.FontWeight(s.Semibold))
 			return
 		}
 		ui.Text("正在共享屏幕").Style(s.TextColor(mint), s.FontWeight(s.Semibold))
 		ui.Spacer()
-		if a.audio.Get().Disabled {
+		if disabled {
 			ui.Text("电脑音频已停用").Style(s.FontSize(14))
 			return
 		}
-		last := self.ComputerSound
+		last := computerSound
 		sound := ui.NewSignal(last)
 		ui.Text("共享电脑音频").Style(s.FontSize(14))
-		ui.Switch(sound, "").Label("共享电脑音频")
+		toggleSwitch(sound, "共享电脑音频")
 		ui.Effect(func() {
 			on := sound.Get()
 			if on != last && a.session != nil {
@@ -175,21 +195,41 @@ func (a *app) sharingBar(self meeting.Participant) {
 	})
 }
 
-func renderStage(state *meeting.State) {
-	if len(state.Others) == 0 && state.Self.Camera == nil {
-		waiting(state)
-		return
-	}
-	n := len(state.Others) + 1
-	cols := min(2, n)
-	if n > 4 {
-		cols = 3
-	}
-	ui.Box().Style(s.Grow(1), s.MinHeight(0), s.Columns(s.Repeat(cols, s.Fr(1))), s.Rows(s.Repeat((n+cols-1)/cols, s.Fr(1))), s.Gap(12)).Children(func() {
-		participant(state.Self, 0)
-		for i, p := range state.Others {
-			participant(p, i+1)
+func (a *app) members() []meeting.Participant {
+	st := a.state.Get()
+	return append([]meeting.Participant{st.Self}, st.Others...)
+}
+
+// Keep the camera players and their textures alive across speaking/mute events.
+func (a *app) renderStage() {
+	ui.DynamicOn(func() int {
+		state := a.state.Get()
+		if len(state.Others) == 0 && state.Self.Camera == nil {
+			return 0
 		}
+		return len(state.Others) + 1
+	}, func(n int) {
+		if n == 0 {
+			ui.Dynamic(func() { waiting(a.state.Get()) })
+			return
+		}
+		cols := min(2, n)
+		if n > 4 {
+			cols = 3
+		}
+		ui.Box().Style(s.Grow(1), s.MinHeight(0), s.Columns(s.Repeat(cols, s.Fr(1))), s.Rows(s.Repeat((n+cols-1)/cols, s.Fr(1))), s.Gap(12)).Children(func() {
+			ui.ForStore(a.members, func(p meeting.Participant) string { return p.ID }, func(peer *ui.Store[meeting.Participant]) {
+				id := ui.Untrack(func() string { return peer.Get().ID })
+				index := 0
+				for i, p := range a.state.Peek().Others {
+					if p.ID == id {
+						index = i + 1
+						break
+					}
+				}
+				participant(peer, index)
+			})
+		})
 	})
 }
 
@@ -277,12 +317,8 @@ func (a *app) sharedStage(screen *screenView) {
 
 // Keep each camera mounted when a participant speaks or changes mute state.
 func (a *app) cameraStrip() {
-	members := func() []meeting.Participant {
-		st := a.state.Get()
-		return append([]meeting.Participant{st.Self}, st.Others...)
-	}
 	ui.Column().Style(s.Width(174), s.Gap(9)).Children(func() {
-		ui.ForStore(members, func(p meeting.Participant) string { return p.ID }, func(peer *ui.Store[meeting.Participant]) {
+		ui.ForStore(a.members, func(p meeting.Participant) string { return p.ID }, func(peer *ui.Store[meeting.Participant]) {
 			speaking := func() bool { return peer.Get().Speaking }
 			ui.Box().Style(s.Grow(1), s.MinHeight(0), s.MaxHeight(143), s.Background(tile), s.Radius(12), s.Align(s.Center), s.Justify(s.Center),
 				s.BorderWidth(2), s.BorderColor(s.Transparent), s.When(speaking, s.BorderColor(mint))).Children(func() {

@@ -103,7 +103,7 @@ func Run() {
 		a.endpoint = loadProfile()
 		win := mygo.NewWindow(mygo.WindowOptions{
 			Title: "GoMeet", Width: 1056, Height: 664, MinWidth: 800, MinHeight: 560,
-			UseContentSize: true, BackgroundColor: "#131821", Content: ui.View(a.view),
+			UseContentSize: true, BackgroundColor: "#101318", Content: ui.View(a.view),
 		})
 		a.window = win
 		var buf bytes.Buffer
@@ -255,7 +255,9 @@ func (a *app) view() {
 	theme.SurfaceHover, theme.SurfacePressed = hover, tile
 	theme.Inverse, theme.InverseText = hover, foreground
 	theme.MenuHighlight, theme.MenuHighlightText = hover, white
-	theme.Accent, theme.AccentHover, theme.AccentPressed = blue, blueHover, blueDown
+	theme.Accent, theme.AccentText = highlight, onPrimary
+	theme.AccentHover, theme.AccentPressed, theme.Focus = highlight, highlight, highlight
+	theme.Selection, theme.Success, theme.Danger = secondaryContainer, mint, danger
 	theme.Text, theme.TextMuted = foreground, light
 	theme.Font = "Inter, Segoe UI, Noto Sans CJK SC, Microsoft YaHei UI, sans-serif"
 	theme.FontSize = 15
