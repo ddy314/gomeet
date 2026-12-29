@@ -44,6 +44,9 @@ func (a *app) roomView() {
 	})
 	muted := func() bool { return a.state.Get().Self.Muted }
 	toggle := func() {
+		if a.settings.Peek() != "" {
+			return
+		}
 		if a.audio.Peek().Disabled {
 			a.toggleAudio()
 			return
@@ -59,7 +62,7 @@ func (a *app) roomView() {
 	}
 	exit := func() {
 		state := a.state.Peek()
-		if state.Hosting && len(state.Others) > 0 {
+		if a.general.Peek().ConfirmLeave || (state.Hosting && len(state.Others) > 0) {
 			confirm.Set(true)
 			return
 		}
@@ -78,8 +81,11 @@ func (a *app) roomView() {
 			icon(users, 19)
 			ui.Text(func() string { return fmt.Sprintf("%d 人", 1+len(a.state.Get().Others)) })
 			ui.Box().Style(s.Width(1), s.Height(18), s.Background(s.Hex("#424b5b")))
-			ui.Box().Style(s.Width(8), s.Height(8), s.Background(mint), s.Radius(4))
-			ui.Text(a.elapsed).Style(s.FontWeight(s.Medium), s.FontSize(16))
+			ui.Show(func() bool { return !a.general.Get().HideTimer }, func() {
+				ui.Box().Style(s.Width(8), s.Height(8), s.Background(mint), s.Radius(4))
+				ui.Text(a.elapsed).Style(s.FontWeight(s.Medium), s.FontSize(16))
+			})
+			a.settingsButton()
 		})
 		ui.Dynamic(func() {
 			state := a.state.Get()
@@ -147,11 +153,17 @@ func (a *app) roomView() {
 	})
 	ui.Dialog(confirm, func(panel ui.Element) {
 		panel.Style(s.Padding(26), s.Gap(20), s.Radius(16), s.Background(surface))
-		ui.Text("结束局域网会议？").Style(s.FontSize(19), s.FontWeight(s.Bold))
-		ui.Text("你是本次会议的发起人，结束后所有人都会离开。")
+		title, label := "离开会议？", "确认离开"
+		if a.state.Peek().Hosting {
+			title, label = "结束局域网会议？", "确认结束"
+		}
+		ui.Text(title).Style(s.FontSize(19), s.FontWeight(s.Bold))
+		if a.state.Peek().Hosting {
+			ui.Text("你是本次会议的发起人，结束后所有人都会离开。")
+		}
 		ui.Row().Style(s.Gap(12), s.Justify(s.End)).Children(func() {
 			ui.Button("取消").Style(ghost, s.Height(40)).OnClick(func() { confirm.Set(false) })
-			ui.Button("确认结束").Style(leaveStyle, s.Height(40), s.Radius(10)).OnClick(a.leave)
+			ui.Button(label).Style(leaveStyle, s.Height(40), s.Radius(10)).OnClick(a.leave)
 		})
 	})
 }

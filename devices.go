@@ -11,7 +11,7 @@ var (
 	check = symbol(`<path d="m5 12 4.5 4.5L19 7"/>`)
 )
 
-func (a *app) useAudio(next meeting.Audio) {
+func (a *app) applyAudio(next meeting.Audio) {
 	a.audio.Set(next)
 	if next.Disabled {
 		a.micOn.Set(false)
@@ -19,7 +19,11 @@ func (a *app) useAudio(next meeting.Audio) {
 	if a.session != nil {
 		a.session.SetAudio(next)
 	}
-	if err := a.save(a.server.Peek()); err != nil {
+}
+
+func (a *app) useAudio(next meeting.Audio) {
+	a.applyAudio(next)
+	if err := a.save(a.preferences()); err != nil {
 		a.audioError.Set("无法保存音频设备，下次启动时需要重新选择")
 	} else {
 		a.audioError.Set("")
@@ -128,7 +132,7 @@ func (a *app) deviceMenu(style s.Attr) {
 		}
 		menuRow(label, false, func() { open.Set(false); a.toggleAudio() })
 		divider()
-		menuRow("音频设置", false, func() { open.Set(false); a.audioSettings.Set(true) })
+		menuRow("音频设置", false, func() { open.Set(false); a.settings.Set(audioTab) })
 	}, ui.Placement{Side: ui.SideTop, Align: s.Center, Offset: 9, EdgeMargin: 12, SwallowOutside: true})
 }
 
@@ -146,34 +150,4 @@ func deviceSelect(title string, value *ui.Signal[string], list []meeting.Device)
 		}
 		return "已选设备不可用，请重新选择"
 	}).Label(title).Style(s.Height(42), s.Width(s.Fill), s.FontSize(14))
-}
-
-func (a *app) audioPanel(panel ui.Element) {
-	panel.Style(s.Width(584), s.Padding(26), s.Gap(14), s.Radius(18), s.Background(surface), s.TextColor(foreground))
-	ui.Text("音频设置").Style(s.FontSize(22), s.FontWeight(s.Bold))
-	next := a.audio.Peek()
-	out, in := ui.NewSignal(next.Speaker), ui.NewSignal(next.Microphone)
-	refresh := ui.NewSignal(0)
-	ui.Dynamic(func() {
-		refresh.Get()
-		a.withDevices(func(list meeting.Devices) {
-			deviceSelect("扬声器", out, list.Speakers)
-			deviceSelect("麦克风", in, list.Microphones)
-		})
-	})
-	hint := "建议戴耳机避免回声。切换设备会保留当前静音状态。"
-	if next.Disabled {
-		hint = "电脑音频已停用。保存选择后，可在音频菜单中重新启用。"
-	}
-	ui.Text(hint).Style(s.FontSize(14), s.TextColor(light))
-	ui.Row().Style(s.Gap(10), s.Margin(6, 0, 0, 0)).Children(func() {
-		ui.Button("刷新设备").Style(ghost, s.Height(40), s.FontSize(14)).OnClick(func() { refresh.Set(refresh.Peek() + 1) })
-		ui.Spacer()
-		ui.Button("取消").Style(ghost, s.Height(40), s.FontSize(14)).OnClick(func() { a.audioSettings.Set(false) })
-		ui.Button("保存").Style(primary, s.Height(40), s.FontSize(14), s.Width(86)).OnClick(func() {
-			next.Speaker, next.Microphone = out.Peek(), in.Peek()
-			a.useAudio(next)
-			a.audioSettings.Set(false)
-		})
-	})
 }

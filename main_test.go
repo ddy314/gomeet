@@ -105,7 +105,20 @@ func TestDesktop(t *testing.T) {
 	click(t, tt, "选择音频设备")
 	waitText(t, tt, "选择麦克风")
 	shot(t, tt, "call-devices")
+	click(t, tt, "音频设置")
+	waitText(t, tt, "系统默认（内置麦克风）")
+	if !tt.HasText("常规") || !tt.HasText("网络") {
+		t.Fatal(tt.Texts())
+	}
+	shot(t, tt, "room-settings")
+	click(t, tt, "麦克风")
 	click(t, tt, "USB 麦克风")
+	click(t, tt, "常规")
+	click(t, tt, "显示会议时长")
+	click(t, tt, "保存")
+	if !app.general.Peek().HideTimer || !app.inCall.Peek() || app.audio.Peek().Microphone != "usb" || !tt.HasText("林溪") {
+		t.Fatal(tt.Texts())
+	}
 	click(t, tt, "选择音频设备")
 	waitText(t, tt, "选择扬声器")
 	click(t, tt, "停用电脑音频")
@@ -121,7 +134,16 @@ func TestDesktop(t *testing.T) {
 		t.Fatal(tt.Texts())
 	}
 	click(t, tt, "取消")
+	click(t, other, "设置")
+	click(t, other, "离开会议前确认")
+	click(t, other, "保存")
 	click(t, other, "离开会议")
+	if !other.HasText("确认离开") {
+		t.Fatal(other.Texts())
+	}
+	click(t, other, "取消")
+	click(t, other, "离开会议")
+	click(t, other, "确认离开")
 	if !other.HasText("新建会议") {
 		t.Fatal(other.Texts())
 	}
@@ -233,4 +255,61 @@ func testDevices() (meeting.Devices, error) {
 			{ID: "headset", Name: "蓝牙耳机麦克风"},
 		},
 	}, nil
+}
+
+func TestSettingsNavigation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settings.json")
+	a := newApp(preferences{Name: "小夏"}, path)
+	a.listDevices = testDevices
+	tt := ui.NewTester(a.view, 800, 560)
+	click(t, tt, "设置")
+	shot(t, tt, "general")
+	if !tt.HasText("常规设置") {
+		t.Fatal(tt.Texts())
+	}
+	click(t, tt, "入会时静音")
+	click(t, tt, "显示会议时长")
+	click(t, tt, "离开会议前确认")
+	click(t, tt, "音频")
+	waitText(t, tt, "系统默认（内置麦克风）")
+	click(t, tt, "麦克风")
+	click(t, tt, "USB 麦克风")
+	click(t, tt, "网络")
+	click(t, tt, "信令地址")
+	tt.Type("https://example.org")
+	click(t, tt, "音频")
+	waitText(t, tt, "USB 麦克风")
+	click(t, tt, "保存")
+	var saved preferences
+	buf, err := os.ReadFile(path)
+	if err != nil || json.Unmarshal(buf, &saved) != nil {
+		t.Fatal(err, string(buf))
+	}
+	if saved.Server != "wss://example.org" || saved.Microphone != "usb" || saved.General != (generalOptions{StartUnmuted: true, HideTimer: true, ConfirmLeave: true}) {
+		t.Fatal(saved)
+	}
+	if !a.micOn.Peek() || !tt.HasText("入会时开麦") {
+		t.Fatal(tt.Texts())
+	}
+	click(t, tt, "网络模式")
+	click(t, tt, "使用局域网")
+	click(t, tt, "常规")
+	click(t, tt, "入会时静音")
+	click(t, tt, "取消")
+	if a.preferences() != saved {
+		t.Fatal("cancel committed changes", a.preferences())
+	}
+	click(t, tt, "网络模式")
+	click(t, tt, "使用局域网")
+	click(t, tt, "信令地址")
+	tt.Type("bad-host")
+	click(t, tt, "常规")
+	click(t, tt, "保存")
+	if !tt.HasText("网络设置") || a.preferences() != saved {
+		t.Fatal("validation did not focus network", tt.Texts())
+	}
+	click(t, tt, "取消")
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Fatal(u)
+	}
 }

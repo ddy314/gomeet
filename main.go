@@ -22,11 +22,18 @@ import (
 // An explicit setting, including an empty one for LAN, takes precedence.
 var defaultServer string
 
+type generalOptions struct {
+	StartUnmuted bool `json:"startUnmuted,omitempty"`
+	HideTimer    bool `json:"hideTimer,omitempty"`
+	ConfirmLeave bool `json:"confirmLeave,omitempty"`
+}
+
 type preferences struct {
-	Name       string `json:"name"`
-	Server     string `json:"server"`
-	Microphone string `json:"microphone,omitempty"`
-	Speaker    string `json:"speaker,omitempty"`
+	General    generalOptions `json:"general,omitzero"`
+	Name       string         `json:"name"`
+	Server     string         `json:"server"`
+	Microphone string         `json:"microphone,omitempty"`
+	Speaker    string         `json:"speaker,omitempty"`
 }
 
 func main() {
@@ -64,39 +71,44 @@ func main() {
 }
 
 type app struct {
-	audio                         *ui.Signal[meeting.Audio]
-	audioSettings                 *ui.Signal[bool]
-	audioError                    *ui.Signal[string]
-	listDevices                   func() (meeting.Devices, error)
-	file                          string
-	name, server, input, errText  *ui.Signal[string]
-	settings, micOn, busy, inCall *ui.Signal[bool]
-	state                         *ui.Signal[*meeting.State]
-	session                       *meeting.Session
-	cancel                        context.CancelFunc
-	started                       time.Time
-	now                           *ui.Signal[time.Time]
+	audio                        *ui.Signal[meeting.Audio]
+	settings                     *ui.Signal[string]
+	general                      *ui.Signal[generalOptions]
+	audioError                   *ui.Signal[string]
+	listDevices                  func() (meeting.Devices, error)
+	file                         string
+	name, server, input, errText *ui.Signal[string]
+	micOn, busy, inCall          *ui.Signal[bool]
+	state                        *ui.Signal[*meeting.State]
+	session                      *meeting.Session
+	cancel                       context.CancelFunc
+	started                      time.Time
+	now                          *ui.Signal[time.Time]
 }
 
 func newApp(p preferences, file string) *app {
 	return &app{
-		audio:         ui.NewSignal(meeting.Audio{Microphone: p.Microphone, Speaker: p.Speaker}),
-		audioSettings: ui.NewSignal(false), audioError: ui.NewSignal(""), listDevices: meeting.ListDevices,
+		audio:   ui.NewSignal(meeting.Audio{Microphone: p.Microphone, Speaker: p.Speaker}),
+		general: ui.NewSignal(p.General), audioError: ui.NewSignal(""), listDevices: meeting.ListDevices,
 		file: file, name: ui.NewSignal(p.Name), server: ui.NewSignal(p.Server), input: ui.NewSignal(""),
-		errText: ui.NewSignal(""), settings: ui.NewSignal(false), micOn: ui.NewSignal(false),
+		errText: ui.NewSignal(""), settings: ui.NewSignal(""), micOn: ui.NewSignal(p.General.StartUnmuted),
 		busy: ui.NewSignal(false), inCall: ui.NewSignal(false), state: ui.NewSignal(&meeting.State{}),
 		now: ui.NewSignal(time.Now()),
 	}
 }
 
-func (a *app) save(server string) error {
+func (a *app) preferences() preferences {
+	return preferences{Name: strings.TrimSpace(a.name.Peek()), Server: a.server.Peek(), Microphone: a.audio.Peek().Microphone, Speaker: a.audio.Peek().Speaker, General: a.general.Peek()}
+}
+
+func (a *app) save(p preferences) error {
 	if a.file == "" {
 		return nil
 	}
 	if err := os.MkdirAll(filepath.Dir(a.file), 0700); err != nil {
 		return err
 	}
-	data, err := json.Marshal(preferences{Name: strings.TrimSpace(a.name.Peek()), Server: server, Microphone: a.audio.Peek().Microphone, Speaker: a.audio.Peek().Speaker})
+	data, err := json.Marshal(p)
 	if err != nil {
 		return err
 	}
@@ -115,7 +127,8 @@ func (a *app) leave() {
 	a.stop()
 	a.busy.Set(false)
 	a.inCall.Set(false)
-	a.micOn.Set(false)
+	a.settings.Set("")
+	a.micOn.Set(a.general.Peek().StartUnmuted && !a.audio.Peek().Disabled)
 }
 
 func (a *app) connect(create bool) {
@@ -143,7 +156,7 @@ func (a *app) connect(create bool) {
 					a.started = time.Now()
 					a.now.Set(a.started)
 					a.busy.Set(false)
-					_ = a.save(config.Server)
+					_ = a.save(a.preferences())
 				}
 				a.state.Set(&state)
 				a.inCall.Set(true)
@@ -182,7 +195,7 @@ func (a *app) view() {
 	stop = c.After(time.Second, tick)
 	ui.OnCleanup(func() { stop(); a.stop() })
 	ui.Show(a.inCall, a.roomView, a.home)
-	ui.Dialog(a.audioSettings, a.audioPanel)
+	ui.DialogFor(a.settings, a.settingsPanel)
 }
 
 func (a *app) clock() string {

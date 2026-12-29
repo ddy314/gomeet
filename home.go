@@ -3,21 +3,19 @@ package main
 import (
 	"strings"
 
-	"github.com/ddy314/gomeet/internal/meeting"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
 func (a *app) home() {
-	openSettings := func() { a.settings.Set(true) }
+
 	ui.Column().Style(page, s.Background(dark)).Children(func() {
 		ui.Row().Style(s.Height(84), s.Padding(0, 36)).Children(func() {
 			brand(white)
 			ui.Spacer()
 			ui.Text(a.clock).Style(s.FontSize(15), s.TextColor(light), s.FontWeight(s.Medium))
 			ui.Box().Style(s.Width(1), s.Height(19), s.Background(line), s.Margin(0, 15, 0, 21))
-			ui.Button("").Label("设置").Tooltip("设置").OnClick(openSettings).
-				Style(ghost, s.Width(40), s.Height(40), s.Padding(0)).Children(func() { icon(gear, 22) })
+			a.settingsButton()
 		})
 		ui.Column().Style(s.Grow(1), s.Align(s.Center), s.Justify(s.Center), s.Padding(0, 44, 56, 44)).Children(func() {
 			ui.Row().Style(s.Width(s.Fill), s.MaxWidth(960), s.Gap(scaledGap)).Children(func() {
@@ -26,7 +24,7 @@ func (a *app) home() {
 					ui.Row().Style(s.Margin(0, 0, 10, 0)).Children(func() {
 						ui.Text("语音会议").Style(s.FontSize(29), s.FontWeight(s.Bold), s.TextColor(foreground))
 						ui.Spacer()
-						ui.Button("").Label("网络模式").OnClick(openSettings).Style(ghost, s.Height(34), s.Padding(0, 5), s.Gap(5), s.FontSize(13), s.FontWeight(s.Regular)).Children(func() {
+						ui.Button("").Label("网络模式").OnClick(func() { a.settings.Set(networkTab) }).Style(ghost, s.Height(34), s.Padding(0, 5), s.Gap(5), s.FontSize(13), s.FontWeight(s.Regular)).Children(func() {
 							ui.Show(func() bool { return a.server.Get() == "" }, func() { icon(wifi, 16); ui.Text("局域网") }, func() { icon(world, 16); ui.Text("在线会议") })
 							icon(arrow, 14)
 						})
@@ -48,7 +46,7 @@ func (a *app) home() {
 			})
 		})
 	})
-	ui.Dialog(a.settings, a.settingsPanel)
+
 	ui.Dialog(a.busy, func(panel ui.Element) {
 		panel.Style(s.Background(surface), s.Align(s.Center), s.Gap(18), s.Padding(26))
 		ui.Spinner().Style(s.Width(28), s.Height(28), s.TextColor(blue))
@@ -103,40 +101,5 @@ func (a *app) preview() {
 				a.deviceMenu(style)
 			})
 		})
-	})
-}
-
-func (a *app) settingsPanel(panel ui.Element) {
-	server := ui.NewSignal(a.server.Peek())
-	msg := ui.NewSignal("")
-	save := func() {
-		value, err := meeting.Server(server.Peek())
-		if err != nil {
-			msg.Set(err.Error())
-			return
-		}
-		if err := a.save(value); err != nil {
-			msg.Set("无法保存设置，请检查配置目录权限")
-			return
-		}
-		a.server.Set(value)
-		a.settings.Set(false)
-		a.errText.Set("")
-	}
-	panel.Style(s.Width(460), s.Padding(28), s.Gap(16), s.Radius(18), s.Background(surface))
-	ui.Text("会议设置").Style(s.FontSize(22), s.FontWeight(s.Bold))
-	ui.Text("信令服务器").Style(s.FontWeight(s.Semibold), s.Margin(8, 0, 0, 0))
-	field(server, "信令地址", "https://…workers.dev", world, save)
-	ui.Text("跨网开会请使用 Cloudflare Worker 地址。留空时只在局域网内创建会议。收到完整邀请后可直接粘贴加入。").Style(s.FontSize(14), s.TextColor(light), s.LineHeight(1.55))
-	ui.Button("音频设置").Style(subtle, s.FontSize(14), s.Height(38)).OnClick(func() { a.settings.Set(false); a.audioSettings.Set(true) })
-	ui.Show(func() bool { return msg.Get() != "" }, func() { ui.Text(msg).Style(s.FontSize(13), s.TextColor(danger)) })
-	ui.Row().Style(s.Gap(10), s.Margin(6, 0, 0, 0)).Children(func() {
-		if defaultServer != "" {
-			ui.Button("恢复默认").Style(ghost, s.FontSize(14), s.Height(40), s.Padding(0, 4)).OnClick(func() { server.Set(defaultServer); save() })
-		}
-		ui.Button("使用局域网").Style(ghost, s.FontSize(14), s.Height(40), s.Padding(0, 4)).OnClick(func() { server.Set(""); save() })
-		ui.Spacer()
-		ui.Button("取消").Style(ghost, s.FontSize(14), s.Height(40)).OnClick(func() { a.settings.Set(false) })
-		ui.Button("保存").Style(primary, s.FontSize(14), s.Height(40), s.Width(86)).OnClick(save)
 	})
 }
