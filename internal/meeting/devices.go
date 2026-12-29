@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ddy314/gomeet/internal/voice"
 	"github.com/egoist/mygo/plugins/audiocapture"
 	ma "github.com/intermernet/gominiaudio"
 )
@@ -20,6 +21,9 @@ import (
 // Empty IDs follow the system default. An explicit choice must still exist
 // when opened, especially for input where silently substituting is unsafe.
 type Audio struct {
+	Voice         *voice.Profile
+	VoiceEnabled  bool
+	VoiceGPU      bool
 	NoiseDisabled bool
 	Microphone    string
 	Speaker       string

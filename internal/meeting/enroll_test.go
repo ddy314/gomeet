@@ -1,0 +1,118 @@
+package meeting
+
+import (
+	"context"
+	"errors"
+	"io"
+	"math"
+	"testing"
+	"time"
+
+	"github.com/ddy314/gomeet/internal/voice"
+	"github.com/egoist/mygo/plugins/audiocapture"
+)
+
+// Deliver four frames at a time. The progress callback paces this device
+// without a real microphone or an eight-second sleep.
+type voiceSource struct {
+	sample       int
+	step, closed chan struct{}
+}
+
+func (s *voiceSource) Format() audiocapture.Format {
+	return audiocapture.Format{SampleRate: sampleRate, Channels: 1}
+}
+func (s *voiceSource) Close() error { close(s.closed); return nil }
+func (s *voiceSource) Read(dst []float32) (int, error) {
+	if s.sample%(4*frameSize) == 0 {
+		select {
+		case <-s.closed:
+			return 0, io.EOF
+		case <-s.step:
+		}
+	}
+	n := min(len(dst), 4*frameSize-s.sample%(4*frameSize))
+	for i := range n {
+		sec := float64(s.sample+i) / sampleRate
+		dst[i] = float32((.08 + .06*math.Sin(14*sec)) * math.Sin(2*math.Pi*190*sec+math.Sin(20*sec)))
+	}
+	s.sample += n
+	return n, nil
+}
+
+func TestLocalVoiceEnrollment(t *testing.T) {
+	for _, stop := range []int{0, 24} {
+		src := &voiceSource{step: make(chan struct{}, 1), closed: make(chan struct{})}
+		src.step <- struct{}{}
+		backend := audiocapture.NewFakeBackend(nil, func(req audiocapture.StreamRequest) (audiocapture.Stream, error) {
+			if req.DeviceID != "chosen" || req.SystemAudio {
+				return nil, errors.New("wrong device")
+			}
+			return src, nil
+		})
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		last := 0
+		p, err := enrollVoice(ctx, "chosen", func(progress int) {
+			if progress != last+1 {
+				t.Fatal("progress jumped", last, progress)
+			}
+			last = progress
+			if progress == stop {
+				cancel()
+			} else if progress < 100 {
+				src.step <- struct{}{}
+			}
+		}, backend)
+		cancel()
+		if stop == 0 && (err != nil || !p.Valid() || last != 100) {
+			t.Fatal("incomplete", last, err)
+		}
+		if stop != 0 && (err == nil || p != nil || last != stop) {
+			t.Fatal("ignored cancellation", last)
+		}
+		select {
+		case <-src.closed:
+		default:
+			t.Fatal("device leaked")
+		}
+	}
+}
+
+func TestVoiceSwitchWhileUnmuted(t *testing.T) {
+	m := microphone{input: new(gain)}
+	defer m.closeStream()
+	p := &voice.Profile{Version: 1, Shape: [64]float32{1, -1}}
+	opts := Audio{Voice: p, VoiceEnabled: true, NoiseDisabled: true}
+	var x [frameSize]float32
+	x[frameSize-1] = .5
+	m.configure(opts)
+	m.processInput(&x)
+	stream := m.stream
+	if stream == nil {
+		t.Fatal("profile ignored")
+	}
+	opts.Speaker = "other"
+	m.configure(opts)
+	m.processInput(&x)
+	if m.stream != stream {
+		t.Fatal("speaker change reset microphone model")
+	}
+	x[frameSize-1] = .5
+	m.processInput(&x)
+	opts.VoiceEnabled = false
+	m.configure(opts)
+	clear(x[:])
+	x[12] = .25
+	want := x
+	m.processInput(&x)
+	if m.stream != nil || x != want {
+		t.Fatal("filter remained active after disable")
+	}
+	opts.VoiceEnabled = true
+	m.configure(opts)
+	clear(x[:])
+	m.processInput(&x)
+	if x != [frameSize]float32{} || m.stream == stream {
+		t.Fatal("leaked audio from old stream")
+	}
+}

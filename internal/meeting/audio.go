@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ddy314/gomeet/internal/voice"
 	"github.com/egoist/mygo/plugins/audiocapture"
 	"github.com/pion/opus"
 	"github.com/pion/rtp"
@@ -44,6 +45,11 @@ func (m *meter) observe(pcm []float32) {
 }
 func (m *meter) active() bool { return time.Now().UnixMilli()-m.lastVoice.Load() < 350 }
 
+type voiceOptions struct {
+	profile *voice.Profile
+	gpu     bool
+}
+
 type microphone struct {
 	rec   *audiocapture.Recorder
 	input *gain
@@ -52,16 +58,14 @@ type microphone struct {
 	meter meter
 
 	noiseDisabled atomic.Bool
-	reducer       noiseReducer // owned by the capture goroutine
+	desired       atomic.Pointer[voiceOptions]
+	// Only the capture goroutine touches filter history or GPU resources.
+	active  *voiceOptions
+	stream  *voice.Stream
+	reducer noiseReducer
 }
 
-// Capture only while unmuted. One encoder feeds the same local track on all
-// connections, and muting drops the capture handle and the encoder state.
-func startMic(parent context.Context, backend audiocapture.Backend, id string, track *webrtc.TrackLocalStaticSample, input *gain, noiseDisabled bool) (*microphone, error) {
-	encoder, err := opus.NewEncoder(opus.WithApplication(opus.ApplicationVoIP), opus.WithBitrate(voiceBitrate))
-	if err != nil {
-		return nil, err
-	}
+func openMicrophone(backend audiocapture.Backend, id string) (*audiocapture.Recorder, error) {
 	if backend == nil && id != "" && runtime.GOOS == "linux" {
 		backend = namedCapture{}
 	}
@@ -76,11 +80,44 @@ func startMic(parent context.Context, backend audiocapture.Backend, id string, t
 		rec.Close()
 		return nil, err
 	}
+	return rec, nil
+}
+
+// Capture only while unmuted. One encoder feeds the same local track on all
+// connections, and muting drops the capture handle and the encoder state.
+func startMic(parent context.Context, backend audiocapture.Backend, audio Audio, track *webrtc.TrackLocalStaticSample, input *gain) (*microphone, error) {
+	encoder, err := opus.NewEncoder(opus.WithApplication(opus.ApplicationVoIP), opus.WithBitrate(voiceBitrate))
+	if err != nil {
+		return nil, err
+	}
+	rec, err := openMicrophone(backend, audio.Microphone)
+	if err != nil {
+		return nil, err
+	}
 	ctx, cancel := context.WithCancel(parent)
 	mic := &microphone{rec: rec, input: input, stop: cancel, done: make(chan error, 1)}
-	mic.setNoiseReduction(!noiseDisabled)
+	mic.configure(audio)
 	go func() { mic.done <- mic.run(ctx, encoder, track); close(mic.done) }()
 	return mic, nil
+}
+
+func (m *microphone) configure(audio Audio) {
+	m.setNoiseReduction(!audio.NoiseDisabled)
+	if !audio.VoiceEnabled || !audio.Voice.Valid() {
+		m.desired.Store(nil)
+		return
+	}
+	next := voiceOptions{profile: audio.Voice, gpu: audio.VoiceGPU}
+	if prev := m.desired.Load(); prev == nil || *prev != next {
+		m.desired.Store(&next)
+	}
+}
+
+func (m *microphone) closeStream() {
+	if m.stream != nil {
+		m.stream.Close()
+		m.stream = nil
+	}
 }
 
 func (m *microphone) setNoiseReduction(enabled bool) {
@@ -88,6 +125,17 @@ func (m *microphone) setNoiseReduction(enabled bool) {
 }
 
 func (m *microphone) processInput(pcm *[frameSize]float32) {
+	if opts := m.desired.Load(); opts != m.active {
+		m.closeStream()
+		m.active = opts
+		m.reducer = noiseReducer{}
+		if opts != nil {
+			m.stream = voice.New(opts.profile, opts.gpu)
+		}
+	}
+	if m.stream != nil {
+		m.stream.Apply(pcm)
+	}
 	if !m.noiseDisabled.Load() {
 		m.reducer.apply(pcm)
 	} else {
@@ -114,6 +162,7 @@ func (m *microphone) close() {
 }
 
 func (m *microphone) run(ctx context.Context, enc *opus.Encoder, track *webrtc.TrackLocalStaticSample) error {
+	defer m.closeStream()
 	var pcm [frameSize]float32
 	var encoded [1276]byte
 	var rate voiceRate

@@ -8,3 +8,6 @@ node_modules/
 /gomeet-server
 client.json
 server.json
+__pycache__/
+*.pcm
+*.npy

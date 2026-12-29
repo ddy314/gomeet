@@ -201,7 +201,7 @@ func (r *room) changeAudio(next Audio) error {
 		r.stopSound()
 	}
 	if r.mic != nil {
-		r.mic.setNoiseReduction(!next.NoiseDisabled)
+		r.mic.configure(next)
 	}
 	if prev.Speaker != next.Speaker || r.mixer.failed {
 		r.mixer.close()
@@ -253,7 +253,7 @@ func (r *room) toggleMic() error {
 		r.closeMic()
 	} else {
 		r.micEpoch.Add(1)
-		mic, err := startMic(r.ctx, r.session.backend, r.audio.Microphone, r.track, &r.session.input, r.audio.NoiseDisabled)
+		mic, err := startMic(r.ctx, r.session.backend, r.audio, r.track, &r.session.input)
 		if err != nil {
 			r.warning = "无法打开麦克风，请检查系统权限或重新选择输入设备"
 			return r.send(message{Type: "mute", Muted: true})

@@ -16,6 +16,7 @@ import (
 	"github.com/ddy314/gomeet/internal/capture"
 	"github.com/ddy314/gomeet/internal/meeting"
 	"github.com/ddy314/gomeet/internal/relay"
+	"github.com/ddy314/gomeet/internal/voice"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 )
@@ -53,11 +54,32 @@ type generalOptions struct {
 
 type preferences struct {
 	NoiseDisabled bool           `json:"noiseDisabled,omitempty"`
+	Voice         *voice.Profile `json:"voice,omitempty"`
+	VoiceEnabled  bool           `json:"voiceEnabled,omitempty"`
+	VoiceGPU      bool           `json:"voiceGPU,omitempty"`
 	Levels        meeting.Levels `json:"levels,omitzero"`
 	General       generalOptions `json:"general,omitzero"`
 	Name          string         `json:"name"`
 	Microphone    string         `json:"microphone,omitempty"`
 	Speaker       string         `json:"speaker,omitempty"`
+}
+
+func (p preferences) audio(disabled bool) meeting.Audio {
+	return meeting.Audio{
+		Microphone: p.Microphone, Speaker: p.Speaker, NoiseDisabled: p.NoiseDisabled, Disabled: disabled,
+		Voice: p.Voice, VoiceEnabled: p.VoiceEnabled, VoiceGPU: p.VoiceGPU,
+	}
+}
+
+func loadPreferences(file string) preferences {
+	var p preferences
+	if data, err := os.ReadFile(file); err == nil {
+		if json.Unmarshal(data, &p) != nil || !p.Voice.Valid() {
+			// Unmarshal can partially populate the profile even on error.
+			p.Voice, p.VoiceEnabled, p.VoiceGPU = nil, false, false
+		}
+	}
+	return p
 }
 
 func Run() {
@@ -66,9 +88,7 @@ func Run() {
 	var prefs preferences
 	if err == nil {
 		file = filepath.Join(dir, "GoMeet", "settings.json")
-		if data, err := os.ReadFile(file); err == nil {
-			_ = json.Unmarshal(data, &prefs)
-		}
+		prefs = loadPreferences(file)
 	}
 	if prefs.Name == "" {
 		prefs.Name = "访客"
@@ -103,6 +123,7 @@ type app struct {
 	audioError           *ui.Signal[string]
 	listSources          func(context.Context) ([]capture.Source, error)
 	listDevices          func() (meeting.Devices, error)
+	enrollVoice          func(context.Context, string, func(int)) (*voice.Profile, error)
 	file                 string
 	name, input, errText *ui.Signal[string]
 	micOn, busy, inCall  *ui.Signal[bool]
@@ -115,9 +136,9 @@ type app struct {
 
 func newApp(p preferences, file string) *app {
 	return &app{
-		levels:  p.Levels,
-		audio:   ui.NewSignal(meeting.Audio{Microphone: p.Microphone, Speaker: p.Speaker, NoiseDisabled: p.NoiseDisabled}),
-		general: ui.NewSignal(p.General), audioError: ui.NewSignal(""), listDevices: meeting.ListDevices, listSources: capture.Sources,
+		levels: p.Levels, audio: ui.NewSignal(p.audio(false)),
+		enrollVoice: meeting.EnrollVoice,
+		general:     ui.NewSignal(p.General), audioError: ui.NewSignal(""), listDevices: meeting.ListDevices, listSources: capture.Sources,
 		file: file, name: ui.NewSignal(p.Name), input: ui.NewSignal(""),
 		errText: ui.NewSignal(""), settings: ui.NewSignal(""), micOn: ui.NewSignal(p.General.StartUnmuted),
 		busy: ui.NewSignal(false), inCall: ui.NewSignal(false), state: ui.NewSignal(&meeting.State{}),
@@ -126,7 +147,12 @@ func newApp(p preferences, file string) *app {
 }
 
 func (a *app) preferences() preferences {
-	return preferences{NoiseDisabled: a.audio.Peek().NoiseDisabled, Levels: a.levels, Name: strings.TrimSpace(a.name.Peek()), Microphone: a.audio.Peek().Microphone, Speaker: a.audio.Peek().Speaker, General: a.general.Peek()}
+	audio := a.audio.Peek()
+	return preferences{
+		Name: strings.TrimSpace(a.name.Peek()), General: a.general.Peek(), Levels: a.levels,
+		Microphone: audio.Microphone, Speaker: audio.Speaker, NoiseDisabled: audio.NoiseDisabled,
+		Voice: audio.Voice, VoiceEnabled: audio.VoiceEnabled, VoiceGPU: audio.VoiceGPU,
+	}
 }
 
 func (a *app) save(p preferences) error {
@@ -140,7 +166,22 @@ func (a *app) save(p preferences) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(a.file, data, 0600)
+	// Replace old settings, which may have broader permissions, with a
+	// private file. A failed write must leave the previous profile intact.
+	f, err := os.CreateTemp(filepath.Dir(a.file), ".settings-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	_, writeErr := f.Write(data)
+	closeErr := f.Close()
+	if writeErr != nil {
+		return writeErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(f.Name(), a.file)
 }
 
 func (a *app) stop() {
@@ -160,7 +201,7 @@ func (a *app) leave() {
 }
 
 func (a *app) connect(create bool) {
-	if a.session != nil {
+	if a.session != nil || a.settings.Peek() != "" {
 		return
 	}
 	config := meeting.Config{Create: create, Name: a.name.Peek(), Input: a.input.Peek(), Server: a.endpoint, MicOn: a.micOn.Peek(), Audio: a.audio.Peek()}

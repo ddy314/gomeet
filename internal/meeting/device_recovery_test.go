@@ -23,7 +23,7 @@ func TestMicrophoneStall(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		mic, err := startMic(t.Context(), backend, "", track, new(gain), false)
+		mic, err := startMic(t.Context(), backend, Audio{}, track, new(gain))
 		if err != nil {
 			t.Fatal(err)
 		}

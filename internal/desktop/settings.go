@@ -11,6 +11,7 @@ import (
 const (
 	generalTab = "常规"
 	audioTab   = "音频"
+	voiceTab   = "我的声音"
 )
 
 func (a *app) settingsButton() {
@@ -35,12 +36,14 @@ func (a *app) settingsPanel(initial string, panel ui.Element) {
 		ui.OnCleanup(func() { session.SetLevels(a.levels) })
 	}
 	noise := ui.NewSignal(!p.NoiseDisabled)
+	voice := newVoiceDraft(p)
 	muted := ui.NewSignal(!p.General.StartUnmuted)
 	timer := ui.NewSignal(!p.General.HideTimer)
 	confirm := ui.NewSignal(p.General.ConfirmLeave)
 	save := func() {
 		p.Speaker, p.Microphone = out.Peek(), in.Peek()
 		p.NoiseDisabled = !noise.Peek()
+		p.Voice, p.VoiceEnabled, p.VoiceGPU = voice.profile.Peek(), voice.enabled.Peek(), voice.gpu.Peek()
 		p.Levels = meeting.Levels{Input: meeting.AtPercent(int(input.Peek())), Output: meeting.AtPercent(int(output.Peek()))}
 		p.General = generalOptions{StartUnmuted: !muted.Peek(), HideTimer: !timer.Peek(), ConfirmLeave: confirm.Peek()}
 		if err := a.save(p); err != nil {
@@ -52,10 +55,7 @@ func (a *app) settingsPanel(initial string, panel ui.Element) {
 		}
 		a.levels = p.Levels
 		a.general.Set(p.General)
-		next := a.audio.Peek()
-		next.Speaker, next.Microphone = p.Speaker, p.Microphone
-		next.NoiseDisabled = p.NoiseDisabled
-		a.applyAudio(next)
+		a.applyAudio(p.audio(a.audio.Peek().Disabled))
 		a.audioError.Set("")
 		a.errText.Set("")
 		a.settings.Set("")
@@ -67,7 +67,7 @@ func (a *app) settingsPanel(initial string, panel ui.Element) {
 		for _, item := range []struct {
 			title string
 			glyph *ui.SVG
-		}{{generalTab, gear}, {audioTab, mic}} {
+		}{{generalTab, gear}, {audioTab, mic}, {voiceTab, waveform}} {
 			ui.Button("").Label(item.title).OnClick(func() { tab.Set(item.title) }).Style(ghost, s.Justify(s.Start), s.Gap(12), s.Height(44), s.Radius(10),
 				s.FontSize(15), s.FontWeight(s.Medium), s.When(func() bool { return tab.Get() == item.title }, s.Background(s.Hex("#24395c")), s.TextColor(highlight))).
 				Children(func() { icon(item.glyph, 18); ui.Text(item.title) })
@@ -84,14 +84,16 @@ func (a *app) settingsPanel(initial string, panel ui.Element) {
 				preference("离开会议前确认", "点击离开会议时先询问，避免误触。", confirm)
 			case audioTab:
 				a.audioSection(out, in, output, input, noise)
+			case voiceTab:
+				a.voiceSection(voice, in)
 			}
 		})
 		ui.Spacer()
-		ui.Show(func() bool { return msg.Get() != "" }, func() { ui.Text(msg).Style(s.FontSize(13), s.TextColor(danger)) })
 		ui.Box().Style(s.Height(1), s.Background(line))
-		ui.Row().Style(s.Gap(10), s.Justify(s.End)).Children(func() {
+		ui.Row().Style(s.Gap(10)).Children(func() {
+			ui.Text(msg).Style(s.FontSize(13), s.TextColor(danger), s.Grow(1))
 			ui.Button("取消").Style(ghost, s.Height(40), s.FontSize(14)).OnClick(func() { a.settings.Set("") })
-			ui.Button("保存").Style(primary, s.Height(40), s.FontSize(14), s.Width(86)).OnClick(save)
+			ui.Button("保存").Style(primary, s.Height(40), s.FontSize(14), s.Width(86)).Disabled(voice.recording).OnClick(save)
 		})
 	})
 }
@@ -100,8 +102,8 @@ func settingsTitle(title string) {
 	ui.Text(title).Style(s.FontSize(21), s.FontWeight(s.Bold), s.Margin(0, 0, 9, 0))
 }
 
-func preference(title, help string, value *ui.Signal[bool]) {
-	ui.Row().Style(s.Height(66), s.Gap(12)).Children(func() {
+func preference(title, help string, value *ui.Signal[bool]) ui.Element {
+	return ui.Row().Style(s.Height(66), s.Gap(12)).Children(func() {
 		ui.Column().Style(s.Grow(1), s.Gap(5)).Children(func() {
 			ui.Text(title).Style(s.FontWeight(s.Semibold))
 			ui.Text(help).Style(s.FontSize(14), s.TextColor(light))

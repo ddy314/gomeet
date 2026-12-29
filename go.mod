@@ -3,6 +3,7 @@ module github.com/ddy314/gomeet
 go 1.27.3
 
 require (
+	github.com/ebitengine/purego v0.11.1
 	github.com/egoist/mygo v1.0.0-beta.18
 	github.com/intermernet/gominiaudio v0.0.5
 	github.com/pion/ice/v4 v4.4.11
@@ -17,7 +18,6 @@ require (
 
 require (
 	github.com/cloudflare/circl v1.6.2 // indirect
-	github.com/ebitengine/purego v0.11.1 // indirect
 	github.com/go-text/typesetting v0.3.5 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/pion/datachannel v1.6.4 // indirect
