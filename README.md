@@ -19,13 +19,23 @@ GoMeet 是一款供朋友一起开语音会议的桌面应用，支持 Windows �
 
 ![通话中的设备菜单](docs/call-devices.png)
 
-- **静音** 释放麦克风，仍能听到其他人。
+打开 **设置 → 音频**，用 **输出音量** 调整自己听到的声音，用 **输入音量** 调整对方听到的声音。两个滑块均支持 0% 到 200%，100% 为原始音量。通话中可边拖动边试听，点击 **保存** 记住设置，点击 **取消** 撤销更改。**重置音量** 让两个滑块回到 100%。
+
+![音量调节](docs/audio-settings.png)
+
+- 音量只影响 GoMeet。输入音量调至 0% 时，麦克风仍可处于开启状态。要释放麦克风，请点 **静音**，此时仍能听到其他人。
 - **停用电脑音频** 关闭收音和播放，保留会议连接。重新启用后需要手动开麦。
 - 点击右上角齿轮，在 **常规** 里设置入会时静音、是否显示会议时长和离开前确认。
 
 ## 自行部署
 
 桌面端使用 [MyGo](https://github.com/egoist/mygo) 绘制界面，以 [Pion WebRTC](https://github.com/pion/webrtc) 传输 Opus 语音。GoMeet 服务器在内存中管理房间，转发信令和加密语音包。客户端优先通过 QUIC 连接，入会时 UDP 不可用会尝试同一端口的 TCP/TLS。无需 Tailscale、Cloudflare Worker 或公共 STUN 服务。
+
+### 语音传输
+
+- 客户端每 20 毫秒编码一帧 Opus。连续约 200 毫秒接近无声时，编码码率从 48 kbps 降至 16 kbps，检测到声音的第一帧即恢复。麦克风静音时停止采集。
+- UDP 接收端从 20 毫秒播放缓冲开始。检测到晚到包后，可在后续缺帧时用 Opus 补偿并多留一些等待时间，目标缓冲上限为 80 毫秒。网络恢复后，在安静片段逐步减少额外缓冲。上述时间只计算接收端缓冲，实际通话还受网络和音频设备影响。
+- TCP 回退时保留按序播放，初始缓冲 40 毫秒，能容纳最多 28 帧的短时积压。
 
 ### 服务器
 
@@ -59,6 +69,17 @@ sudo /usr/local/bin/gomeet-server -identity /etc/gomeet/server.json -client 203.
 Linux 运行时需要 GTK 4、PulseAudio 或带 PulseAudio 兼容服务的 PipeWire，以及中文字体。Windows 使用 WASAPI。
 
 公开构建不含任何私人服务器配置。使用 [GitHub Actions](https://github.com/ddy314/gomeet/actions/workflows/check.yml) 的通用版本时，将 `client.json` 放在可执行文件旁边。开发时可直接运行 `GOMEET_PROFILE=/path/to/client.json go run .`。
+
+## 代码结构
+
+| 目录 | 内容 |
+| --- | --- |
+| `internal/desktop` | 窗口、音频设置、资源和界面测试 |
+| `internal/meeting` | 会话、设备、编码、混音和播放缓冲 |
+| `internal/relay` | 房间管理与加密连接 |
+| `cmd/gomeet-server` | 服务器入口和配置导出 |
+| `scripts` | 私有客户端构建和服务器安装 |
+| `worker` | 旧版信令服务，新版不使用 |
 
 ## 测试
 

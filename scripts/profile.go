@@ -27,5 +27,5 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	fmt.Printf("package main\n\nconst bundledProfile = %q\n", base64.StdEncoding.EncodeToString(data))
+	fmt.Printf("package desktop\n\nconst bundledProfile = %q\n", base64.StdEncoding.EncodeToString(data))
 }

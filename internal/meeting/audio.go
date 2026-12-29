@@ -16,13 +16,17 @@ import (
 )
 
 const (
-	sampleRate = 48000
-	frameSize  = 960
-	frameTime  = 20 * time.Millisecond
+	sampleRate   = 48000
+	voiceBitrate = 48000
+	quietBitrate = 16000
+	frameSize    = 960
+	frameTime    = 20 * time.Millisecond
 
 	// Allow a delayed TCP read to deliver half a second of speech at once.
 	// This is a ceiling on the backlog, not the initial playout delay.
-	streamFrames = 28
+	streamFrames    = 28
+	datagramFrames  = 8
+	maxPlayoutDelay = 4 * frameTime
 )
 
 type meter struct{ lastVoice atomic.Int64 }
@@ -40,6 +44,7 @@ func (m *meter) active() bool { return time.Now().UnixMilli()-m.lastVoice.Load()
 
 type microphone struct {
 	rec   *audiocapture.Recorder
+	input *gain
 	stop  context.CancelFunc
 	done  chan error
 	meter meter
@@ -47,8 +52,8 @@ type microphone struct {
 
 // Capture only while unmuted. One encoder feeds the same local track on all
 // connections, and muting drops the capture handle and the encoder state.
-func startMic(parent context.Context, backend audiocapture.Backend, id string, track *webrtc.TrackLocalStaticSample) (*microphone, error) {
-	encoder, err := opus.NewEncoder(opus.WithApplication(opus.ApplicationVoIP), opus.WithBitrate(48000))
+func startMic(parent context.Context, backend audiocapture.Backend, id string, track *webrtc.TrackLocalStaticSample, input *gain) (*microphone, error) {
+	encoder, err := opus.NewEncoder(opus.WithApplication(opus.ApplicationVoIP), opus.WithBitrate(voiceBitrate))
 	if err != nil {
 		return nil, err
 	}
@@ -67,7 +72,7 @@ func startMic(parent context.Context, backend audiocapture.Backend, id string, t
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(parent)
-	mic := &microphone{rec: rec, stop: cancel, done: make(chan error, 1)}
+	mic := &microphone{rec: rec, input: input, stop: cancel, done: make(chan error, 1)}
 	go func() { mic.done <- mic.run(ctx, encoder, track); close(mic.done) }()
 	return mic, nil
 }
@@ -81,6 +86,7 @@ func (m *microphone) close() {
 func (m *microphone) run(ctx context.Context, enc *opus.Encoder, track *webrtc.TrackLocalStaticSample) error {
 	var pcm [frameSize]float32
 	var encoded [1276]byte
+	var rate voiceRate
 	for ctx.Err() == nil {
 		for pos := 0; pos < frameSize; {
 			n, err := m.rec.ReadFloat32(ctx, pcm[pos:])
@@ -89,7 +95,11 @@ func (m *microphone) run(ctx context.Context, enc *opus.Encoder, track *webrtc.T
 			}
 			pos += n
 		}
+		m.input.apply(pcm[:])
 		m.meter.observe(pcm[:])
+		if err := rate.update(enc, pcm[:]); err != nil {
+			return err
+		}
 		n, err := enc.EncodeFloat32(pcm[:], encoded[:])
 		if err != nil {
 			return err
@@ -101,6 +111,29 @@ func (m *microphone) run(ctx context.Context, enc *opus.Encoder, track *webrtc.T
 		_ = track.WriteSample(media.Sample{Data: encoded[:n], Duration: frameTime})
 	}
 	return ctx.Err()
+}
+
+// Reduce the encoder budget only after 200 ms of near-silence. Keep the
+// packet cadence and restore the full rate before encoding the first sound.
+type voiceRate struct{ quietFrames int }
+
+func (r *voiceRate) update(enc *opus.Encoder, pcm []float32) error {
+	const threshold = 10
+	if quiet(pcm) {
+		if r.quietFrames < threshold {
+			r.quietFrames++
+			if r.quietFrames == threshold {
+				return enc.SetBitrate(quietBitrate)
+			}
+		}
+		return nil
+	}
+	reduced := r.quietFrames == threshold
+	r.quietFrames = 0
+	if reduced {
+		return enc.SetBitrate(voiceBitrate)
+	}
+	return nil
 }
 
 // A speaker supplies real-time PCM to the room mixer. Pace the decoder: a file
@@ -115,6 +148,12 @@ type speaker struct {
 	deadline time.Time
 	lost     int
 
+	// All playout state belongs to the decoder goroutine.
+	timer         *time.Timer
+	delay, target time.Duration
+	missedAt      time.Time
+	missedSeq     uint16
+
 	ordered     bool
 	lastArrival time.Time
 	trimAfter   time.Time
@@ -122,7 +161,7 @@ type speaker struct {
 
 func newSpeaker(ctx context.Context, m *meter, ordered bool) *speaker {
 	d, _ := opus.NewDecoderWithOutput(sampleRate, 1)
-	capacity := 8
+	capacity := datagramFrames
 	if ordered {
 		capacity = streamFrames
 	}
@@ -143,7 +182,13 @@ func (s *speaker) receive(track *webrtc.TrackRemote) {
 		case <-s.ctx.Done():
 			return
 		case s.packets <- packet:
-		default: // Do not accumulate stale audio when playback stalls.
+		default:
+			// Playback was stalled. Prefer the newest audio on recovery.
+			select {
+			case <-s.packets:
+			default:
+			}
+			s.packets <- packet // sole producer, at least one slot is free
 		}
 	}
 }
@@ -151,8 +196,10 @@ func (s *speaker) receive(track *webrtc.TrackRemote) {
 func (s *speaker) queue(p *rtp.Packet) {
 	now := time.Now()
 	delta := int16(p.SequenceNumber - s.next)
-	reset := delta > 6
+	window := datagramFrames
+	reset := delta >= datagramFrames && len(s.buffer) == 0
 	if s.ordered {
+		window = streamFrames
 		// A burst only shifts the clock if playback actually ran dry.
 		reset = len(s.buffer) == 0 && now.After(s.deadline)
 		if now.Sub(s.lastArrival) >= 4*frameTime {
@@ -163,16 +210,33 @@ func (s *speaker) queue(p *rtp.Packet) {
 	if s.deadline.IsZero() || reset {
 		clear(s.buffer)
 		s.next = p.SequenceNumber
-		s.deadline = now.Add(2 * frameTime)
+		s.delay = frameTime
+		if s.ordered {
+			s.delay = 2 * frameTime
+		}
+		s.target = s.delay
+		s.missedAt = time.Time{}
+		s.deadline = now.Add(s.delay)
 		s.lost = 0
 	} else if delta < 0 {
+		// Only an actual late arrival is evidence that more time would
+		// help. A lost packet, a duplicate or a mute cannot inflate delay.
+		if !s.ordered && s.missedSeq == p.SequenceNumber && !s.missedAt.IsZero() {
+			late := now.Sub(s.missedAt)
+			if late < maxPlayoutDelay {
+				extra := (late/frameTime + 1) * frameTime
+				s.target = min(maxPlayoutDelay, max(s.target, s.delay+extra))
+				s.trimAfter = now.Add(3 * time.Second)
+			}
+			s.missedAt = time.Time{}
+		}
 		return
-	} else if s.ordered && delta >= streamFrames {
+	} else if int(delta) >= window {
 		// Slide the window instead of flushing the entire burst. A large
 		// jump with no overlap is a discontinuity, not a queue of silence.
-		s.next = p.SequenceNumber - (streamFrames - 1)
+		s.next = p.SequenceNumber - uint16(window-1)
 		for seq := range s.buffer {
-			if uint16(seq-s.next) >= streamFrames {
+			if int(uint16(seq-s.next)) >= window {
 				delete(s.buffer, seq)
 			}
 		}
@@ -200,8 +264,12 @@ func (s *speaker) Read(dst []float32) (int, error) {
 			s.queue(p)
 		}
 	}
-	timer := time.NewTimer(time.Until(s.deadline))
-	defer timer.Stop()
+	if s.timer == nil {
+		s.timer = time.NewTimer(time.Until(s.deadline))
+	} else {
+		s.timer.Reset(time.Until(s.deadline))
+	}
+	defer s.timer.Stop()
 	for {
 		select {
 		case <-s.ctx.Done():
@@ -210,9 +278,12 @@ func (s *speaker) Read(dst []float32) (int, error) {
 			if !ok {
 				return 0, io.EOF
 			}
+			due := s.deadline
 			s.queue(p)
-			timer.Reset(time.Until(s.deadline))
-		case <-timer.C:
+			if s.deadline != due {
+				s.timer.Reset(time.Until(s.deadline))
+			}
+		case <-s.timer.C:
 			return s.playFrame(dst[:frameSize]), nil
 		}
 	}
@@ -220,11 +291,23 @@ func (s *speaker) Read(dst []float32) (int, error) {
 
 func (s *speaker) playFrame(dst []float32) int {
 	p := s.buffer[s.next]
+	now := time.Now()
+	if p == nil && !s.ordered && s.delay+frameTime <= s.target && now.Before(s.trimAfter) {
+		// At a new gap, use a bounded interval of Opus loss concealment
+		// while keeping this sequence eligible. Never stall a ready frame.
+		s.delay += frameTime
+		s.deadline = s.deadline.Add(frameTime)
+		s.conceal(dst)
+		return frameSize
+	}
+	if p == nil {
+		s.missedSeq, s.missedAt = s.next, now
+	}
 	delete(s.buffer, s.next)
 	s.next++
 	s.deadline = s.deadline.Add(frameTime)
-	if time.Since(s.deadline) > frameTime {
-		s.deadline = time.Now()
+	if now.Sub(s.deadline) > frameTime {
+		s.deadline = now
 	}
 	if p != nil {
 		if n, err := s.decoder.DecodeToFloat32(p.Payload, dst); err == nil && n == frameSize {
@@ -232,9 +315,17 @@ func (s *speaker) playFrame(dst []float32) int {
 			s.meter.observe(dst)
 			// Once arrivals have settled, recover latency gradually during
 			// quiet passages. Shorten the PCM and its schedule together.
-			if s.ordered && len(s.buffer) >= 4 && time.Now().After(s.trimAfter) && quiet(dst) {
+			excess := len(s.buffer) >= 4
+			if !s.ordered {
+				excess = len(s.buffer) > 0 && s.delay > frameTime
+			}
+			if excess && now.After(s.trimAfter) && quiet(dst) {
+				if !s.ordered {
+					s.delay -= frameTime / 2
+					s.target = s.delay
+				}
 				s.deadline = s.deadline.Add(-frameTime / 2)
-				s.trimAfter = time.Now().Add(200 * time.Millisecond)
+				s.trimAfter = now.Add(200 * time.Millisecond)
 				return n / 2
 			}
 			return n
@@ -243,17 +334,23 @@ func (s *speaker) playFrame(dst []float32) int {
 	clear(dst)
 	s.lost++
 	if s.lost <= 2 {
-		var pcm [frameSize]int16
-		if s.decoder.DecodePLC(pcm[:]) == nil {
-			for i, v := range pcm {
-				dst[i] = float32(v) / (math.MaxInt16 + 1)
-			}
-		}
+		s.conceal(dst)
 	} else if len(s.buffer) == 0 {
 		// Long pauses (mute) don't advance the sender's sequence numbers.
 		s.deadline = time.Time{}
 	}
 	return frameSize
+}
+
+func (s *speaker) conceal(dst []float32) {
+	var pcm [frameSize]int16
+	if s.decoder.DecodePLC(pcm[:]) != nil {
+		clear(dst)
+		return
+	}
+	for i, v := range pcm {
+		dst[i] = float32(v) / (math.MaxInt16 + 1)
+	}
 }
 
 func quiet(pcm []float32) bool {

@@ -206,6 +206,7 @@ func (s *captureStream) Close() error {
 // All remote voices share one output. Decoders keep consuming packets while
 // audio is off, so turning it back on never replays the missed conversation.
 type mixer struct {
+	output     gain
 	wake       chan struct{}
 	blocked    bool
 	lastRender atomic.Int64
@@ -244,6 +245,7 @@ func (m *mixer) play(_ context.Context, s *speaker) {
 func (m *mixer) render(_ *ma.Device, out, _ []byte, _ uint32) {
 	m.lastRender.Store(time.Now().UnixMilli())
 	var buf, mix [frameSize]float32
+	volume := m.output.factor()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for len(out) >= 4 {
@@ -256,7 +258,7 @@ func (m *mixer) render(_ *ma.Device, out, _ []byte, _ uint32) {
 			}
 		}
 		for _, v := range mix[:n] {
-			binary.LittleEndian.PutUint32(out, math.Float32bits(min(1, max(-1, v))))
+			binary.LittleEndian.PutUint32(out, math.Float32bits(scale(v, volume)))
 			out = out[4:]
 		}
 	}

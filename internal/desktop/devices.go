@@ -1,4 +1,4 @@
-package main
+package desktop
 
 import (
 	"github.com/ddy314/gomeet/internal/meeting"

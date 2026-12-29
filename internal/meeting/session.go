@@ -36,6 +36,8 @@ type Session struct {
 	commands chan func(*room) error
 	done     chan struct{}
 	backend  audiocapture.Backend
+	input    gain
+	mixer    mixer
 	play     func(context.Context, *speaker)
 }
 
@@ -60,7 +62,7 @@ func (s *Session) SetAudio(opts Audio) {
 
 type room struct {
 	audio    Audio
-	mixer    mixer
+	mixer    *mixer
 	ctx      context.Context
 	session  *Session
 	notify   func(State)
@@ -95,7 +97,7 @@ func (s *Session) Run(parent context.Context, c Config, notify func(State)) erro
 		return err
 	}
 	r := &room{
-		ctx: ctx, session: s, audio: c.Audio, notify: notify, invite: invite, conn: conn, track: track,
+		ctx: ctx, session: s, mixer: &s.mixer, audio: c.Audio, notify: notify, invite: invite, conn: conn, track: track,
 		outgoing: make(chan message, 128), media: make(chan message, 64), me: welcome.Member, peers: make(map[string]*peer),
 	}
 	if s.play == nil {
@@ -175,7 +177,7 @@ func (r *room) toggleMic() error {
 		r.mic.close()
 		r.mic = nil
 	} else {
-		mic, err := startMic(r.ctx, r.session.backend, r.audio.Microphone, r.track)
+		mic, err := startMic(r.ctx, r.session.backend, r.audio.Microphone, r.track, &r.session.input)
 		if err != nil {
 			r.warning = "无法打开麦克风，请检查系统权限或重新选择输入设备"
 			return r.send(message{Type: "mute", Muted: true})

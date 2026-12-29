@@ -1,4 +1,4 @@
-package main
+package desktop
 
 import (
 	"encoding/json"
@@ -164,7 +164,7 @@ func waitText(t *testing.T, tt *ui.Tester, want string) {
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		tt.Frame()
-		if tt.HasText(want) {
+		if tt.HasExactText(want) {
 			tt.Advance(250 * time.Millisecond)
 			return
 		}
@@ -293,5 +293,53 @@ func TestSettingsNavigation(t *testing.T) {
 	}
 	if u := tt.Untracked(); len(u) > 0 {
 		t.Fatal(u)
+	}
+}
+
+func TestVolumeControls(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settings.json")
+	a := newApp(preferences{Name: "测试"}, path)
+	a.listDevices = testDevices
+	tt := ui.NewTester(a.view, 800, 560)
+	open := func() {
+		click(t, tt, "设置")
+		click(t, tt, "音频")
+		waitText(t, tt, "系统默认（内置麦克风）")
+	}
+	adjust := func(label string, key ui.Key, value string) {
+		t.Helper()
+		if err := tt.Focus("调节" + label); err != nil {
+			t.Fatal(err)
+		}
+		tt.Key(0, key)
+		waitText(t, tt, value)
+	}
+	open()
+	adjust("输出音量", ui.KeyHome, "0%")
+	adjust("输入音量", ui.KeyEnd, "200%")
+	click(t, tt, "刷新设备")
+	waitText(t, tt, "200%")
+	click(t, tt, "常规")
+	click(t, tt, "音频")
+	waitText(t, tt, "0%")
+	shot(t, tt, "volume-compact")
+	click(t, tt, "保存")
+	data, err := os.ReadFile(path)
+	var saved preferences
+	if err != nil || json.Unmarshal(data, &saved) != nil || saved.Levels.Input.Percent() != 200 || saved.Levels.Output.Percent() != 0 || a.micOn.Peek() {
+		t.Fatal("incorrect saved levels", err, saved)
+	}
+	open()
+	click(t, tt, "重置音量")
+	waitText(t, tt, "100%")
+	click(t, tt, "取消")
+	if a.levels != saved.Levels {
+		t.Fatal("cancel committed levels")
+	}
+	open()
+	click(t, tt, "重置音量")
+	click(t, tt, "保存")
+	if a.levels != (meeting.Levels{}) {
+		t.Fatal("failed to reset")
 	}
 }

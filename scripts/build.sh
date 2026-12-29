@@ -14,7 +14,7 @@ trap 'rm -f "$build/profile.go" "$build/overlay.json"; rmdir "$build"' EXIT
   go run ./scripts/profile.go
 ) < "$profile" > "$build/profile.go"
 cd "$(dirname "$0")/.."
-printf '{"Replace":{"profile.go":"%s/profile.go"}}' "$build" > "$build/overlay.json"
+printf '{"Replace":{"internal/desktop/profile.go":"%s/profile.go"}}' "$build" > "$build/overlay.json"
 mkdir -p dist
 export CGO_ENABLED=0 GOARCH=amd64
 GOOS=linux go build -overlay "$build/overlay.json" -trimpath -ldflags '-s -w' -o dist/gomeet .
