@@ -26,7 +26,7 @@ jobs:
       - run: go test -timeout 90s ./...
       - name: Build Windows client
         if: runner.os == 'Windows'
-        run: go build -trimpath -ldflags "-s -w -H windowsgui" -o dist/GoMeet.exe .
+        run: .\scripts\build.cmd
       - name: Build Linux client
         if: runner.os == 'Linux'
         run: go build -trimpath -ldflags "-s -w" -o dist/gomeet .
@@ -46,9 +46,10 @@ jobs:
           go-version-file: go.mod
       - run: go test -race -timeout 120s ./...
       - run: CGO_ENABLED=0 go build -trimpath -o gomeet-server ./cmd/gomeet-server
-      - name: Check private build with a temporary local identity
+      - name: Build both generic desktop clients
+        run: ./scripts/build.sh
+      - name: Test video with synthetic frames
         run: |
-          umask 077
-          ./gomeet-server -identity "$RUNNER_TEMP/server.json" -init
-          ./gomeet-server -identity "$RUNNER_TEMP/server.json" -client 127.0.0.1:47891 > "$RUNNER_TEMP/client.json"
-          ./scripts/build.sh "$RUNNER_TEMP/client.json"
+          sudo apt-get update -qq
+          sudo apt-get install -y ffmpeg
+          go test -count=1 -timeout 120s ./internal/vcodec ./internal/meeting

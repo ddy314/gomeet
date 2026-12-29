@@ -7,9 +7,14 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/ddy314/gomeet/internal/capture"
+	"github.com/ddy314/gomeet/internal/loopback"
 	"github.com/ddy314/gomeet/internal/relay"
+	"github.com/ddy314/gomeet/internal/vcodec"
 	"github.com/egoist/mygo/plugins/audiocapture"
 	"github.com/pion/webrtc/v4"
 )
@@ -21,8 +26,12 @@ const (
 
 type Participant struct {
 	Member
-	Speaking bool
-	Status   string
+	Speaking      bool
+	Status        string
+	Camera        *Picture
+	Screen        *Picture
+	ComputerSound bool
+	ScreenPending bool
 }
 
 type State struct {
@@ -39,10 +48,13 @@ type Session struct {
 	input    gain
 	mixer    mixer
 	play     func(context.Context, *speaker)
+	capture  screenInput
+	encode   encoderFunc
+	loopback loopback.Capture
 }
 
 func New() *Session {
-	return &Session{commands: make(chan func(*room) error, 16), done: make(chan struct{})}
+	return &Session{encode: vcodec.Encode, capture: capture.Stream, loopback: loopback.Stream, commands: make(chan func(*room) error, 16), done: make(chan struct{})}
 }
 
 // Keep changes ordered. Coalescing disable + enable into a single event
@@ -61,21 +73,31 @@ func (s *Session) SetAudio(opts Audio) {
 }
 
 type room struct {
-	audio    Audio
-	mixer    *mixer
-	ctx      context.Context
-	session  *Session
-	notify   func(State)
-	invite   Invite
-	conn     *relay.Conn
-	track    *webrtc.TrackLocalStaticSample
-	outgoing chan message
-	media    chan message
-	me       Member
-	mic      *microphone
-	warning  string
-	peers    map[string]*peer
-	last     State
+	audio           Audio
+	mixer           *mixer
+	ctx             context.Context
+	session         *Session
+	notify          func(State)
+	invite          Invite
+	conn            *relay.Conn
+	track           *webrtc.TrackLocalStaticSample
+	sound           *webrtc.TrackLocalStaticSample
+	soundSharing    bool
+	soundMu         sync.Mutex
+	soundBatch      atomic.Int32
+	soundGeneration atomic.Uint32
+	stopLoop        context.CancelFunc
+	video           [2]videoTrack
+	sources         [2]*publisher
+	videoWarning    string
+	vq              videoQueue
+	outgoing        chan message
+	media           chan queuedMedia
+	me              Member
+	mic             *microphone
+	warning         string
+	peers           map[string]*peer
+	last            State
 }
 
 func (s *Session) Run(parent context.Context, c Config, notify func(State)) error {
@@ -98,7 +120,10 @@ func (s *Session) Run(parent context.Context, c Config, notify func(State)) erro
 	}
 	r := &room{
 		ctx: ctx, session: s, mixer: &s.mixer, audio: c.Audio, notify: notify, invite: invite, conn: conn, track: track,
-		outgoing: make(chan message, 128), media: make(chan message, 64), me: welcome.Member, peers: make(map[string]*peer),
+		outgoing: make(chan message, 128), media: make(chan queuedMedia, 64), me: welcome.Member, peers: make(map[string]*peer),
+	}
+	if err := r.prepareVideo(); err != nil {
+		return err
 	}
 	if s.play == nil {
 		r.mixer.wake = make(chan struct{}, 1)
@@ -134,8 +159,19 @@ func (r *room) publish() {
 	state := State{Invite: r.invite, Self: Participant{Member: r.me}, Warning: r.warning}
 	state.Self.Muted = r.mic == nil
 	state.Self.Speaking = r.mic != nil && r.mic.meter.active()
+	if v := r.sources[camera]; v != nil {
+		state.Self.Camera = v.pic
+	}
+	if v := r.sources[screen]; v != nil {
+		state.Self.Screen = v.pic
+		state.Self.ScreenPending = !v.live.Load()
+	}
+	state.Self.ComputerSound = r.soundSharing
+	if state.Warning == "" {
+		state.Warning = r.videoWarning
+	}
 	for _, p := range r.peers {
-		state.Others = append(state.Others, Participant{p.Member, !p.Muted && p.meter.active(), p.status()})
+		state.Others = append(state.Others, Participant{Member: p.Member, Speaking: !p.Muted && p.meter.active(), Status: p.status(), Camera: p.video[camera].Load(), Screen: p.video[screen].Load(), ComputerSound: p.computer.Load() != nil})
 	}
 	slices.SortFunc(state.Others, func(a, b Participant) int { return strings.Compare(a.ID, b.ID) })
 	r.mixer.update(r.audio)
@@ -151,6 +187,13 @@ func (r *room) publish() {
 func (r *room) changeAudio(next Audio) error {
 	prev := r.audio
 	r.audio = next
+	wasSharing := r.soundSharing
+	if next.Disabled {
+		r.stopSound()
+	}
+	if r.mic != nil {
+		r.mic.setNoiseReduction(!next.NoiseDisabled)
+	}
 	if prev.Speaker != next.Speaker || r.mixer.failed {
 		r.mixer.close()
 	}
@@ -161,9 +204,15 @@ func (r *room) changeAudio(next Audio) error {
 		r.mic.close()
 		r.mic = nil
 		if next.Disabled {
-			return r.send(message{Type: "mute", Muted: true})
+			if err := r.send(message{Type: "mute", Muted: true}); err != nil {
+				return err
+			}
+		} else {
+			return r.toggleMic()
 		}
-		return r.toggleMic()
+	}
+	if next.Disabled && wasSharing {
+		return r.announce()
 	}
 	return nil
 }
@@ -177,7 +226,7 @@ func (r *room) toggleMic() error {
 		r.mic.close()
 		r.mic = nil
 	} else {
-		mic, err := startMic(r.ctx, r.session.backend, r.audio.Microphone, r.track, &r.session.input)
+		mic, err := startMic(r.ctx, r.session.backend, r.audio.Microphone, r.track, &r.session.input, r.audio.NoiseDisabled)
 		if err != nil {
 			r.warning = "无法打开麦克风，请检查系统权限或重新选择输入设备"
 			return r.send(message{Type: "mute", Muted: true})
@@ -197,6 +246,7 @@ func (r *room) handle(msg message) error {
 		if p := r.peers[msg.From]; p != nil {
 			p.close()
 			delete(r.peers, msg.From)
+			r.rebalance()
 		}
 	case "mute":
 		if p := r.peers[msg.From]; p != nil {
@@ -204,7 +254,7 @@ func (r *room) handle(msg message) error {
 		}
 	case "media":
 		if p := r.peers[msg.From]; p != nil && p.link != nil && len(msg.Packet) > 0 && len(msg.Packet) <= relay.MaxPacket {
-			_, _ = p.link.incoming.Write(msg.Packet, nil)
+			p.link.deliver(msg.Packet)
 		}
 	case "signal":
 		if p := r.peers[msg.From]; p != nil && !p.failed {
@@ -227,7 +277,31 @@ func (r *room) loop() error {
 			stopped = r.mic.done
 		}
 		var err error
+		// Never let a full audio queue starve stop, mute or leave.
 		select {
+		case <-r.ctx.Done():
+			return nil
+		case cmd := <-r.session.commands:
+			if cmd(r) != nil {
+				return errors.New("会议连接异常，请重新加入")
+			}
+			r.publish()
+			continue
+		default:
+		}
+		ready := r.vq.ready
+		if len(r.media) > 0 {
+			ready = nil // Voice and ICE take precedence over bulk video.
+		}
+		select {
+		case msg := <-ready:
+			if r.peers[msg.To] == nil {
+				continue
+			}
+			err = r.send(msg)
+			if err == nil {
+				continue
+			}
 		case <-r.ctx.Done():
 			return nil
 		case <-ticker.C:
@@ -238,7 +312,10 @@ func (r *room) loop() error {
 			err = cmd(r)
 		case <-r.mixer.wake:
 		case msg := <-r.media:
-			err = r.send(msg)
+			if !msg.current(r) {
+				continue
+			}
+			err = r.send(msg.message)
 			if err == nil {
 				continue
 			}

@@ -17,7 +17,7 @@ func dial(ctx context.Context, invite Invite, c Config) (*relay.Conn, message, e
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	if c.Server.Address == "" {
-		return nil, message{}, errors.New("此版本未配置会议服务，请使用已配置的客户端")
+		return nil, message{}, errors.New("请将有效的 client.json 放到程序旁边，然后重新打开 GoMeet")
 	}
 	conn, err := relay.Dial(ctx, c.Server)
 	if err != nil {

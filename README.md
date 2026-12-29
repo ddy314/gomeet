@@ -1,8 +1,38 @@
 # GoMeet
 
-GoMeet 是一款供朋友一起开语音会议的桌面应用，支持 Windows 和 Linux。每场会议最多 6 人，无需注册。所有成员使用同一台服务器，只要分享 9 位会议号就能入会。
+GoMeet 是面向 Windows 11 和 Linux 的小型会议应用。最多 6 人可以一起语音通话、开摄像头、共享屏幕和电脑声音。使用同一台服务器的朋友只要交换 9 位会议号就能入会，无需注册。
 
 ![GoMeet 首页](docs/home.png)
+
+## 从源码运行
+
+向服务器管理员私下索取 **`client.json`**。它含有服务器地址、证书和访问密钥。请只发给可信的参会人，勿上传到公开仓库。编译程序时无需提供它。
+
+### Windows 11 x64
+
+安装 [Git](https://git-scm.com/downloads)、[Go](https://go.dev/dl/)（版本见 [go.mod](go.mod)）和带 libx264 的 [FFmpeg](https://ffmpeg.org/download.html)。在 PowerShell 中运行以下命令。
+
+```powershell
+git clone https://github.com/ddy314/gomeet.git
+cd gomeet
+.\scripts\build.cmd
+```
+
+把收到的 `client.json` 放入 `dist`，双击同目录下的 **`GoMeet.exe`**。视频收发需要在 PATH 中能找到 `ffmpeg.exe`，也可以把它放在程序旁边。只用语音可以省略 FFmpeg。
+
+以后退出 GoMeet，在仓库目录运行 `git pull --ff-only`，再运行 `.\scripts\build.cmd`。更新会保留配置。
+
+### Linux x64
+
+安装 Git、Go、GTK 4、中文字体、PulseAudio 或带 PulseAudio 兼容服务的 PipeWire。视频收发需要带 libx264 的 FFmpeg。Wayland 共享需要 PipeWire 和桌面环境对应的 xdg-desktop-portal 后端。共享电脑音频还需要 `pw-record`、`pw-dump` 和 `pw-link`。
+
+```sh
+git clone https://github.com/ddy314/gomeet.git
+cd gomeet
+./scripts/build.sh
+```
+
+脚本同时生成 Linux 和 Windows 客户端。把 `client.json` 放在 `dist/gomeet` 旁边，运行 `./dist/gomeet`。开发时可指定其他路径，例如 `GOMEET_PROFILE=/path/to/client.json go run .`。
 
 ## 开始通话
 
@@ -12,6 +42,23 @@ GoMeet 是一款供朋友一起开语音会议的桌面应用，支持 Windows �
 4. 默认静音入会。点击 **打开麦克风** 或按 **Ctrl+M** 说话。绿色边框表示正在说话。
 
 发起人离开后，其他人可以继续通话。最后一人离开时，服务器关闭房间，会议号随即失效。
+
+## 摄像头与屏幕共享
+
+- 点击 **开启视频** 使用摄像头。Windows 使用首个 DirectShow 视频设备，Linux 默认打开 `/dev/video0`。
+- 点击 **共享屏幕**，选整个屏幕或窗口和画质，再点 **开始共享**。Linux 会弹出系统选择器。收到共享画面时，可切换专注模式，隐藏参会人侧栏。
+- **共享电脑音频** 每次默认关闭。打开后，即使只分享一个窗口，其他应用的播放声和通知也可能被听见。GoMeet 排除自己的通话声音，麦克风由静音键单独控制。只想让对方听视频时，保持麦克风静音即可。
+- 共享中可在顶部单独开关电脑音频。停止共享或停用电脑音频会关闭声音采集。系统无法隔离应用声音时，会保留画面并提示。开麦时建议戴耳机，避免扬声器的声音透过空气传回麦克风。
+
+![共享选项](docs/share.png)
+
+| 共享画质 | 两人会议目标上限 | 建议 |
+| --- | --- | --- |
+| 流畅 | 720p，30 帧/秒 | 网络或设备负担较重时使用 |
+| 高清（默认） | 1080p，60 帧/秒 | 日常演示和视频 |
+| 精细 | 1440p，60 帧/秒 | 代码和小字较多的桌面 |
+
+发送端先试用可用的硬件编码器，失败时回退到 libx264。静止画面降低更新频率，画面处理跟不上时优先保留新帧。多人参会时自动降低码率和分辨率，同时开摄像头和共享时优先保证共享画面。实际帧率取决于采集源、编解码能力和网络。
 
 ## 音频与设置
 
@@ -23,13 +70,14 @@ GoMeet 是一款供朋友一起开语音会议的桌面应用，支持 Windows �
 
 ![音量调节](docs/audio-settings.png)
 
+- **麦克风降噪** 默认开启，使用传统分频滤波和噪声估计，仅处理麦克风。电脑音频走独立的单声道音轨。
 - 音量只影响 GoMeet。输入音量调至 0% 时，麦克风仍可处于开启状态。要释放麦克风，请点 **静音**，此时仍能听到其他人。
 - **停用电脑音频** 关闭收音和播放，保留会议连接。重新启用后需要手动开麦。
 - 点击右上角齿轮，在 **常规** 里设置入会时静音、是否显示会议时长和离开前确认。
 
 ## 自行部署
 
-桌面端使用 [MyGo](https://github.com/egoist/mygo) 绘制界面，以 [Pion WebRTC](https://github.com/pion/webrtc) 传输 Opus 语音。GoMeet 服务器在内存中管理房间，转发信令和加密语音包。客户端优先通过 QUIC 连接，入会时 UDP 不可用会尝试同一端口的 TCP/TLS。无需 Tailscale、Cloudflare Worker 或公共 STUN 服务。
+桌面端使用 [MyGo](https://github.com/egoist/mygo) 绘制界面，以 [Pion WebRTC](https://github.com/pion/webrtc) 传输 Opus 音频和 H.264 视频。GoMeet 服务器在内存中管理房间，转发信令和加密媒体包。客户端优先通过 QUIC 连接，入会时 UDP 不可用会尝试同一端口的 TCP/TLS。无需 Tailscale、Cloudflare Worker 或公共 STUN 服务。
 
 ### 语音传输
 
@@ -56,34 +104,25 @@ umask 077
 sudo /usr/local/bin/gomeet-server -identity /etc/gomeet/server.json -client 203.0.113.10:47891 > client.json
 ```
 
-将 `client.json` 通过安全渠道传到构建机。**服务器私钥所在的 `server.json` 只保留在服务器上。** 客户端配置包含服务器地址、用于验证服务器的证书和共享访问密钥。持有配置或内置配置的客户端即可建会，知道会议号即可加入对应会议。请只与受信任的人分享。
-
-### 桌面端
-
-在 Linux 构建机的项目根目录执行以下命令。生成的 `dist/gomeet` 和 `dist/GoMeet.exe` 分别适用于 Linux x64 和 Windows x64，已内置客户端配置，可以单独发给朋友。
-
-```sh
-./scripts/build.sh /path/to/client.json
-```
-
-Linux 运行时需要 GTK 4、PulseAudio 或带 PulseAudio 兼容服务的 PipeWire，以及中文字体。Windows 使用 WASAPI。
-
-公开构建不含任何私人服务器配置。使用 [GitHub Actions](https://github.com/ddy314/gomeet/actions/workflows/check.yml) 的通用版本时，将 `client.json` 放在可执行文件旁边。开发时可直接运行 `GOMEET_PROFILE=/path/to/client.json go run .`。
+通过安全渠道将 `client.json` 交给参会人。**含私钥的 `server.json` 只保留在服务器上。** 持有客户端配置的人能建会，知道会议号后也能加入现有会议。
 
 ## 代码结构
 
 | 目录 | 内容 |
 | --- | --- |
 | `internal/desktop` | 窗口、音频设置、资源和界面测试 |
-| `internal/meeting` | 会话、设备、编码、混音和播放缓冲 |
+| `internal/meeting` | 会话、音视频传输、降噪、混音和播放缓冲 |
+| `internal/capture` | Windows Graphics Capture 与 Linux 桌面门户 |
+| `internal/loopback` | Windows 进程回环和 Linux PipeWire 应用播放流 |
+| `internal/vcodec` | 摄像头输入和 FFmpeg 视频编解码 |
 | `internal/relay` | 房间管理与加密连接 |
 | `cmd/gomeet-server` | 服务器入口和配置导出 |
-| `scripts` | 私有客户端构建和服务器安装 |
+| `scripts` | 通用客户端构建和服务器安装 |
 | `worker` | 旧版信令服务，新版不使用 |
 
 ## 测试
 
-本地测试使用回环服务器和合成音频，覆盖建会、复制会议号、多人通话、设备切换、房间隔离和 TCP 回退。
+本地测试使用回环服务器和合成音画，覆盖建会、复制会议号、多人通话、设备切换、房间隔离和 TCP 回退。安装 FFmpeg 后还会测试屏幕与摄像头同时发送、电脑音频开关和视频解码。
 
 ```sh
 go vet ./...
@@ -91,7 +130,9 @@ go test ./...
 go test -race ./...
 ```
 
-以下可选测试会连接指定的服务器，创建临时房间，验证双向语音、长时间静音后的恢复和会议号失效。测试使用合成音频，无需打开真实麦克风。
+在装有 PipeWire 工具的 Linux 上可运行 `GOMEET_TEST_PIPEWIRE=1 go test -count=1 ./internal/loopback`，通过独立虚拟音频服务器验证进程排除。
+
+以下可选测试会连接指定的服务器，创建临时房间，验证双向语音、长时间静音后的恢复、会议号失效和视频收发。测试使用合成图像和声音，不打开真实的屏幕、摄像头或麦克风。
 
 ```sh
 GOMEET_LIVE_PROFILE=/path/to/client.json go test -run '^TestLive' -timeout 120s -count=1 -v ./internal/meeting

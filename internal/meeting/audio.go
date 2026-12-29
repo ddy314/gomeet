@@ -48,11 +48,14 @@ type microphone struct {
 	stop  context.CancelFunc
 	done  chan error
 	meter meter
+
+	noiseDisabled atomic.Bool
+	reducer       noiseReducer // owned by the capture goroutine
 }
 
 // Capture only while unmuted. One encoder feeds the same local track on all
 // connections, and muting drops the capture handle and the encoder state.
-func startMic(parent context.Context, backend audiocapture.Backend, id string, track *webrtc.TrackLocalStaticSample, input *gain) (*microphone, error) {
+func startMic(parent context.Context, backend audiocapture.Backend, id string, track *webrtc.TrackLocalStaticSample, input *gain, noiseDisabled bool) (*microphone, error) {
 	encoder, err := opus.NewEncoder(opus.WithApplication(opus.ApplicationVoIP), opus.WithBitrate(voiceBitrate))
 	if err != nil {
 		return nil, err
@@ -73,8 +76,23 @@ func startMic(parent context.Context, backend audiocapture.Backend, id string, t
 	}
 	ctx, cancel := context.WithCancel(parent)
 	mic := &microphone{rec: rec, input: input, stop: cancel, done: make(chan error, 1)}
+	mic.setNoiseReduction(!noiseDisabled)
 	go func() { mic.done <- mic.run(ctx, encoder, track); close(mic.done) }()
 	return mic, nil
+}
+
+func (m *microphone) setNoiseReduction(enabled bool) {
+	m.noiseDisabled.Store(!enabled)
+}
+
+func (m *microphone) processInput(pcm *[frameSize]float32) {
+	if !m.noiseDisabled.Load() {
+		m.reducer.apply(pcm)
+	} else {
+		// Drop filter history so re-enabling cannot replay old audio.
+		m.reducer = noiseReducer{}
+	}
+	m.input.apply(pcm[:])
 }
 
 func (m *microphone) close() {
@@ -95,7 +113,7 @@ func (m *microphone) run(ctx context.Context, enc *opus.Encoder, track *webrtc.T
 			}
 			pos += n
 		}
-		m.input.apply(pcm[:])
+		m.processInput(&pcm)
 		m.meter.observe(pcm[:])
 		if err := rate.update(enc, pcm[:]); err != nil {
 			return err
@@ -178,18 +196,22 @@ func (s *speaker) receive(track *webrtc.TrackRemote) {
 		if err != nil {
 			return
 		}
+		s.pushPacket(packet)
+	}
+}
+
+func (s *speaker) pushPacket(packet *rtp.Packet) {
+	select {
+	case <-s.ctx.Done():
+		return
+	case s.packets <- packet:
+	default:
+		// Playback was stalled. Prefer the newest audio on recovery.
 		select {
-		case <-s.ctx.Done():
-			return
-		case s.packets <- packet:
+		case <-s.packets:
 		default:
-			// Playback was stalled. Prefer the newest audio on recovery.
-			select {
-			case <-s.packets:
-			default:
-			}
-			s.packets <- packet // sole producer, at least one slot is free
 		}
+		s.packets <- packet // sole producer, at least one slot is free
 	}
 }
 

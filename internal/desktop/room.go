@@ -22,6 +22,10 @@ func (a *app) roomView() {
 	c := ui.Current()
 	invite := a.state.Peek().Invite
 	confirm := ui.NewSignal(false)
+	shareOpen := ui.NewSignal(false)
+	focus := ui.NewSignal(false)
+	ui.Dialog(shareOpen, func(panel ui.Element) { a.sharePanel(shareOpen, panel) })
+	ui.Shortcut(0, ui.KeyEscape, func() { focus.Set(false) })
 	copied := ui.NewSignal("")
 	var reset func()
 	copyCode := func() {
@@ -82,22 +86,10 @@ func (a *app) roomView() {
 		})
 		ui.Dynamic(func() {
 			state := a.state.Get()
-			if len(state.Others) == 0 {
-				waiting(state)
-				return
+			if state.Self.Screen != nil {
+				a.sharingBar(state.Self)
 			}
-			n := 1 + len(state.Others)
-			cols := 2
-			if n > 4 {
-				cols = 3
-			}
-			ui.Box().Style(s.Grow(1), s.MinHeight(0), s.Columns(s.Repeat(cols, s.Fr(1))),
-				s.Rows(s.Repeat((n+cols-1)/cols, s.Fr(1))), s.Gap(12)).Children(func() {
-				participant(state.Self, 0)
-				for i, p := range state.Others {
-					participant(p, i+1)
-				}
-			})
+			renderStage(state, focus)
 		})
 		ui.Dynamic(func() {
 			state := a.state.Get()
@@ -114,7 +106,7 @@ func (a *app) roomView() {
 				ui.Text(warning).Style(s.Margin(10, 0, 0, 0), s.FontSize(14), s.TextColor(s.Hex("#ffcd91")), s.TextAlign(s.Center))
 			}
 		})
-		ui.Row().Style(s.Height(96), s.Gap(14), s.Justify(s.Center)).Children(func() {
+		ui.Row().Style(s.Height(92), s.Gap(10), s.Justify(s.Center)).Children(func() {
 			micLabel := func() string {
 				if a.audio.Get().Disabled {
 					return "启用电脑音频"
@@ -126,13 +118,14 @@ func (a *app) roomView() {
 			}
 			ui.Row().Style(s.Gap(1)).Children(func() {
 				ui.Button("").Label(micLabel).Tooltip("切换麦克风  Ctrl+M").OnClick(toggle).
-					Style(control, s.Width(148), s.Padding(0, 6, 0, 14), s.Radius(24, 0, 0, 24), s.When(muted, s.TextColor(s.Hex("#ffaeb0")))).Children(func() {
+					Style(control, s.Width(127), s.Padding(0, 4, 0, 10), s.Radius(24, 0, 0, 24), s.When(muted, s.TextColor(s.Hex("#ffaeb0")))).Children(func() {
 					ui.Show(muted, func() { icon(micOff, 20) }, func() { icon(mic, 20) })
 					ui.Text(micLabel)
 				})
 				a.deviceMenu(control)
 			})
-			ui.Button("").Label("复制会议号").Style(control, s.Width(158)).OnClick(copyCode).Children(func() {
+			a.videoControls(shareOpen)
+			ui.Button("").Label("复制会议号").Style(control, s.Width(138), s.Padding(0, 8)).OnClick(copyCode).Children(func() {
 				icon(copyIcon, 19)
 				ui.Text(func() string {
 					if copied.Get() != "" {
@@ -141,7 +134,7 @@ func (a *app) roomView() {
 					return "复制会议号"
 				})
 			})
-			action("离开会议", hangup, leaveStyle, exit)
+			action("离开会议", hangup, s.Of(leaveStyle, s.Padding(0, 16)), exit)
 		})
 	})
 	ui.Dialog(confirm, func(panel ui.Element) {
@@ -172,7 +165,11 @@ func participant(member meeting.Participant, index int) {
 	}
 	ui.Box().Style(s.MinHeight(0), s.MinWidth(0), s.Radius(18), s.Background(tile), s.BorderWidth(2), s.BorderColor(border),
 		s.Align(s.Center), s.Justify(s.Center)).Children(func() {
-		avatar(member, index)
+		if member.Camera != nil {
+			videoView(member.Camera, false)
+		} else {
+			avatar(member, index)
+		}
 		nameTag(member, index == 0)
 		if member.Status != "" && member.Status != meeting.Connected {
 			ui.Text(member.Status).Style(s.Position(s.Absolute), s.Right(14), s.Top(12), s.TextColor(s.Hex("#ffcf91")), s.FontSize(13))
@@ -198,7 +195,7 @@ func nameTag(p meeting.Participant, self bool) {
 	if self {
 		label += "（我）"
 	}
-	ui.Row().Style(s.Position(s.Absolute), s.Left(16), s.Bottom(15), s.Right(14), s.Gap(8)).Children(func() {
+	ui.Row().Style(s.Position(s.Absolute), s.Left(16), s.Bottom(15), s.Right(14), s.Gap(8), s.When(p.Camera != nil, s.Background(s.RGBA(8, 13, 24, .78)), s.Radius(9), s.Padding(6, 8))).Children(func() {
 		if p.Muted {
 			ui.Icon(micOff).Style(s.FontSize(18), s.TextColor(s.Hex("#ffaeb0")))
 		} else if p.Speaking {

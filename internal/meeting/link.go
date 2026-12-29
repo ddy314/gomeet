@@ -29,7 +29,7 @@ func newRoomLink(offerer bool, send func([]byte)) *roomLink {
 		a, b = b, a
 	}
 	buf := packetio.NewBuffer()
-	buf.SetLimitCount(32)
+	buf.SetLimitCount(128)
 	return &roomLink{local: a, remote: b, incoming: buf, send: send}
 }
 

@@ -1,0 +1,206 @@
+package meeting
+
+import (
+	"context"
+	"encoding/binary"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/ddy314/gomeet/internal/relay"
+	"golang.org/x/time/rate"
+)
+
+// Pion SRTP writes into a 1492-byte buffer. Keep single RTP packets
+// small, then bundle encrypted slices up to the room record size. The
+// relay routes records over 1100 JSON bytes to the ordered stream, so
+// pad short tails to prevent them racing past the frame's first slice.
+// Voice and ICE continue using independent low-latency datagrams.
+const (
+	videoPT      = 102
+	videoMTU     = 1240
+	bundleHeader = "\xf9GV1"
+)
+
+type bundler struct {
+	mu  sync.Mutex
+	buf []byte
+}
+
+func (b *bundler) add(packet []byte, flush bool, send func([]byte)) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(packet)+2+len(bundleHeader) > relay.MaxPacket {
+		return
+	}
+	if len(b.buf)+2+len(packet) > relay.MaxPacket {
+		b.flush(send)
+	}
+	if b.buf == nil {
+		b.buf = append(make([]byte, 0, relay.MaxPacket), bundleHeader...)
+	}
+	b.buf = binary.BigEndian.AppendUint16(b.buf, uint16(len(packet)))
+	b.buf = append(b.buf, packet...)
+	if flush {
+		b.flush(send)
+	}
+}
+
+func (b *bundler) flush(send func([]byte)) {
+	const minimum = 810
+	if len(b.buf) < minimum {
+		b.buf = b.buf[:minimum]
+	}
+	send(b.buf)
+	b.buf = nil
+}
+
+// All packets inside a bundle are still authenticated by SRTP.
+func (l *roomLink) deliver(packet []byte) {
+	if len(packet) < len(bundleHeader) || string(packet[:len(bundleHeader)]) != bundleHeader {
+		_, _ = l.incoming.Write(packet, nil)
+		return
+	}
+	packet = packet[len(bundleHeader):]
+	for len(packet) >= 2 {
+		size := int(binary.BigEndian.Uint16(packet))
+		packet = packet[2:]
+		if size < 12 || size > len(packet) {
+			return
+		}
+		_, _ = l.incoming.Write(packet[:size], nil)
+		packet = packet[size:]
+	}
+}
+
+type videoQueue struct {
+	pending chan message
+	ready   chan message
+	pace    *rate.Limiter
+}
+
+func (q *videoQueue) start(ctx context.Context) {
+	q.pending = make(chan message, 36)
+	q.ready = make(chan message)
+	q.pace = rate.NewLimiter(260, 18)
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case m := <-q.pending:
+				if q.pace.Wait(ctx) != nil {
+					return
+				}
+				select {
+				case q.ready <- m:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}
+	}()
+}
+
+type queuedMedia struct {
+	message
+	soundGeneration uint32 // zero for voice, ICE and other control packets
+}
+
+func (m queuedMedia) current(r *room) bool {
+	return m.soundGeneration == 0 || (r.soundSharing && m.soundGeneration == r.soundGeneration.Load())
+}
+
+func (r *room) packetWriter(ctx context.Context, id string, soundID *atomic.Uint32) func([]byte) {
+	var pack bundler
+	var sound soundBundle
+	return func(packet []byte) {
+		if len(packet) >= 12 && packet[0]>>6 == 2 && packet[1]&127 == videoPT {
+			pack.add(packet, packet[1]&128 != 0, func(b []byte) {
+				// Backpressure stops the encoder from reading stale pixels.
+				// A slow or departing peer must never lock Pion teardown.
+				msg := message{Type: "media", To: id, Packet: b}
+				select {
+				case r.vq.pending <- msg:
+					return
+				default:
+				}
+				// Never hold Pion track locks across a stalled connection.
+				timer := time.NewTimer(80 * time.Millisecond)
+				defer timer.Stop()
+				select {
+				case r.vq.pending <- msg:
+				case <-ctx.Done():
+				case <-timer.C:
+				}
+			})
+			return
+		}
+		var generation uint32
+		if len(packet) >= 12 && packet[0]>>6 == 2 && packet[1]&127 == 111 && binary.BigEndian.Uint32(packet[8:]) == soundID.Load() {
+			generation = r.soundGeneration.Load()
+			packet = sound.add(packet, r.soundBatch.Load(), generation)
+			if len(packet) == 0 {
+				return
+			}
+		}
+		select {
+		case r.media <- queuedMedia{message: message{Type: "media", To: id, Packet: append([]byte(nil), packet...)}, soundGeneration: generation}:
+		default:
+		}
+	}
+}
+
+// Reserve a 20ms audio packet per member and stream, plus ICE/RTCP, below
+// the original 400 messages/second admission limit of the room server.
+func (r *room) rebalance() {
+	count := max(1, len(r.peers))
+	budget := 370 - 50*count
+	batch := 1
+	if count >= 3 {
+		batch = 3
+	}
+	if count >= 5 {
+		batch = 5
+	}
+	r.soundBatch.Store(int32(batch))
+	if r.soundSharing {
+		budget -= (50*count + batch - 1) / batch
+	}
+	r.vq.pace.SetLimitAt(time.Now(), rate.Limit(max(30, budget)))
+	for _, v := range r.sources {
+		if v != nil {
+			v.resize(count, r.sources[0] != nil && r.sources[1] != nil)
+		}
+	}
+}
+
+// In larger meetings aggregate only the independent computer audio track.
+// Discard pending fragments when sharing ends or restarts. A fresh sound
+// source must never send tail samples belonging to an earlier selection.
+type soundBundle struct {
+	generation uint32
+	count      int32
+	buf        []byte
+}
+
+func (b *soundBundle) add(packet []byte, batch int32, generation uint32) []byte {
+	if b.generation != generation || batch <= 1 || len(b.buf)+len(packet)+2 > relay.MaxPacket {
+		*b = soundBundle{generation: generation}
+	}
+	if batch <= 1 {
+		return packet
+	}
+	if b.count == 0 {
+		b.buf = append(b.buf, bundleHeader...)
+	}
+	b.buf = binary.BigEndian.AppendUint16(b.buf, uint16(len(packet)))
+	b.buf = append(b.buf, packet...)
+	b.count++
+	if b.count < batch {
+		return nil
+	}
+	buf := b.buf
+	b.count, b.buf = 0, nil
+	return buf
+}

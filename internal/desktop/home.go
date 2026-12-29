@@ -20,7 +20,7 @@ func (a *app) home() {
 			ui.Row().Style(s.Width(s.Fill), s.MaxWidth(960), s.Gap(scaledGap)).Children(func() {
 				a.preview()
 				ui.Column().Style(s.Grow(1), s.MaxWidth(360), s.MinWidth(310), s.Gap(16)).Children(func() {
-					ui.Text("语音会议").Style(s.FontSize(29), s.FontWeight(s.Bold), s.TextColor(foreground), s.Margin(0, 0, 8, 0))
+					ui.Text("视频会议").Style(s.FontSize(29), s.FontWeight(s.Bold), s.TextColor(foreground), s.Margin(0, 0, 8, 0))
 					field(a.name, "昵称", "输入你的昵称", user, func() { a.connect(true) })
 					action("新建会议", plus, primary, func() { a.connect(true) })
 					ui.Row().Style(s.Gap(15), s.Margin(3, 0)).Children(func() {

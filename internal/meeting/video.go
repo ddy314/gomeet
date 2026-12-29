@@ -1,0 +1,322 @@
+package meeting
+
+import (
+	"context"
+	"errors"
+	"image"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/ddy314/gomeet/internal/capture"
+	"github.com/ddy314/gomeet/internal/vcodec"
+	"github.com/pion/rtp"
+	"github.com/pion/rtp/codecs"
+	"github.com/pion/webrtc/v4"
+)
+
+const (
+	camera = iota
+	screen
+)
+
+type Quality int
+
+const (
+	FullHD Quality = iota
+	Smooth
+	HighDetail
+)
+
+var videoCodec = webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264, ClockRate: 90000, SDPFmtpLine: "packetization-mode=1;level-asymmetry-allowed=1;profile-level-id=42e033"}
+
+type videoStatus struct {
+	Camera bool `json:"camera,omitempty"`
+	Screen bool `json:"screen,omitempty"`
+	Sound  bool `json:"sound,omitempty"`
+}
+
+func (r *room) videoStatus() *videoStatus {
+	return &videoStatus{Camera: r.sources[camera] != nil, Screen: r.sources[screen] != nil, Sound: r.soundSharing}
+}
+
+func (r *room) announce() error {
+	r.rebalance()
+	status := r.videoStatus()
+	for _, p := range r.peers {
+		if err := r.send(toPeer(p.ID, signal{Video: status})); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (p *peer) setVideo(status *videoStatus) {
+	for kind, on := range []bool{status.Camera, status.Screen} {
+		if !on {
+			if prev := p.video[kind].Swap(nil); prev != nil {
+				prev.stop()
+			}
+		} else if p.video[kind].Load() == nil {
+			p.video[kind].Store(newDecoder(p.ctx))
+		}
+	}
+	p.setComputer(status.Screen && status.Sound)
+}
+
+// Allocate tracks once, so camera, screen and system audio start/stop
+// independently without renegotiating the voice connection.
+func (r *room) prepareVideo() error {
+	var err error
+	r.sound, err = webrtc.NewTrackLocalStaticSample(voiceCodec, "computer", "computer")
+	if err != nil {
+		return err
+	}
+	for i, id := range []string{"camera", "screen"} {
+		t := &r.video[i]
+		t.track, err = webrtc.NewTrackLocalStaticRTP(videoCodec, id, id)
+		if err != nil {
+			return err
+		}
+		t.packetizer = rtp.NewPacketizer(videoMTU, videoPT, 0, &codecs.H264Payloader{}, rtp.NewRandomSequencer(), 90000)
+	}
+	r.vq.start(r.ctx)
+	return nil
+}
+
+type videoTrack struct {
+	track      *webrtc.TrackLocalStaticRTP
+	packetizer rtp.Packetizer
+	mu         sync.Mutex
+	last       time.Time
+}
+
+func (t *videoTrack) send(ctx context.Context, unit []byte) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	now := time.Now()
+	duration := min(time.Second, max(time.Millisecond, now.Sub(t.last)))
+	t.last = now
+	for _, p := range t.packetizer.Packetize(unit, uint32(duration*90000/time.Second)) {
+		if ctx.Err() != nil {
+			return
+		}
+		_ = t.track.WriteRTP(p)
+	}
+}
+
+type encoderFunc func(context.Context, vcodec.Options, <-chan *image.RGBA, func([]byte)) error
+
+type screenInput func(context.Context, capture.Source, int, func(*image.RGBA)) error
+
+type publisher struct {
+	kind    int
+	src     capture.Source
+	quality Quality
+	sound   bool // pending permission, owned by the room loop
+	pic     *Picture
+	ctx     context.Context
+	cancel  context.CancelFunc
+	adjust  chan vcodec.Options
+	opts    vcodec.Options
+	live    atomic.Bool
+	fps     atomic.Int32
+}
+
+func options(kind int, q Quality, peers int, both bool) vcodec.Options {
+	o := vcodec.Options{Width: 1920, Height: 1080, FPS: 60, Bitrate: 4600000}
+	switch q {
+	case Smooth:
+		o = vcodec.Options{Width: 1280, Height: 720, FPS: 30, Bitrate: 1800000}
+	case HighDetail:
+		o = vcodec.Options{Width: 2560, Height: 1440, FPS: 60, Bitrate: 6200000}
+	}
+	if kind == camera {
+		o = vcodec.Options{Camera: true, Width: 1280, Height: 720, FPS: 30, Bitrate: 1300000}
+		if both || peers >= 3 {
+			o.Width, o.Height, o.FPS, o.Bitrate = 640, 360, 20, 540000
+		}
+	}
+	// The server accounts for the encrypted copy to each receiver.
+	// Reduce rate and resolution with fan-out rather than queueing seconds.
+	if peers >= 2 {
+		if kind == screen {
+			o.Width, o.Height, o.FPS = 1280, 720, 30
+		}
+		o.Bitrate = min(o.Bitrate, 3100000/peers)
+	}
+	if peers >= 3 {
+		o.FPS = min(o.FPS, 15)
+		o.Bitrate = min(o.Bitrate, 1800000/peers)
+	}
+	if peers >= 4 {
+		o.Width, o.Height, o.FPS = 640, 360, 10
+		o.Bitrate = 320000
+		if both {
+			o.FPS, o.Bitrate = 6, 180000
+		}
+	}
+	return o
+}
+
+func (v *publisher) resize(peers int, both bool) {
+	next := options(v.kind, v.quality, peers, both)
+	if next == v.opts {
+		return
+	}
+	v.opts = next
+	v.fps.Store(int32(next.FPS))
+	select {
+	case <-v.adjust:
+	default:
+	}
+	v.adjust <- next
+}
+
+func (s *Session) Camera(enabled bool) {
+	s.enqueue(func(r *room) error {
+		if !enabled {
+			return r.stopVideo(camera)
+		}
+		return r.startVideo(camera, capture.Source{}, FullHD, false)
+	})
+}
+
+func (s *Session) Share(src capture.Source, q Quality, sound bool) {
+	s.enqueue(func(r *room) error { return r.startVideo(screen, src, q, sound) })
+}
+func (s *Session) StopShare() { s.enqueue(func(r *room) error { return r.stopVideo(screen) }) }
+
+func (r *room) startVideo(kind int, src capture.Source, q Quality, sound bool) error {
+	if r.sources[kind] != nil {
+		return nil
+	}
+	if !vcodec.Available() {
+		r.videoWarning = "视频需要 FFmpeg。请先安装，或将它放到 GoMeet 旁边。"
+		return nil
+	}
+	if kind == screen && sound && r.audio.Disabled {
+		r.videoWarning = "请先启用电脑音频，再共享声音。"
+		return nil
+	}
+	r.videoWarning = ""
+	ctx, stop := context.WithCancel(r.ctx)
+	v := &publisher{kind: kind, src: src, quality: q, sound: sound, pic: NewPicture(nil), ctx: ctx, cancel: stop, adjust: make(chan vcodec.Options, 1)}
+	if kind == camera {
+		v.pic = newDecoder(ctx)
+	}
+	r.sources[kind] = v
+	go v.run(r)
+	return r.announce()
+}
+
+func (r *room) stopVideo(kind int) error {
+	v := r.sources[kind]
+	if v == nil {
+		return nil
+	}
+	v.cancel()
+	if kind == screen {
+		r.stopSound()
+	}
+	r.sources[kind] = nil
+	return r.announce()
+}
+
+func (v *publisher) run(r *room) {
+	var frames chan *image.RGBA
+	captureDone := make(chan error, 1)
+	if v.kind == screen {
+		frames = make(chan *image.RGBA, 1)
+		fps := options(screen, v.quality, 1, false).FPS
+		go func() {
+			var last time.Time
+			captureDone <- r.session.capture(v.ctx, v.src, fps, func(img *image.RGBA) {
+				if img == nil || v.ctx.Err() != nil {
+					return
+				}
+				now := time.Now()
+				if last.Add(time.Second/time.Duration(max(1, v.fps.Load())) - time.Millisecond).After(now) {
+					return
+				}
+				last = now
+				v.pic.latest.Store(img)
+				select {
+				case <-frames:
+				default:
+				}
+				select {
+				case frames <- img:
+				default:
+				}
+			})
+		}()
+	}
+	var encoderDone chan error
+	var stop context.CancelFunc
+	defer func() {
+		if stop != nil {
+			stop()
+		}
+	}()
+	var warning string
+outer:
+	for {
+		select {
+		case <-v.ctx.Done():
+			return
+		case err := <-captureDone:
+			if err != nil {
+				warning = err.Error()
+			}
+			break outer
+		case err := <-encoderDone:
+			if err != nil && !errors.Is(err, context.Canceled) {
+				warning = "屏幕编码失败，请检查 FFmpeg 或尝试流畅模式。"
+				if v.kind == camera {
+					warning = "无法打开摄像头，请检查设备、系统权限和 FFmpeg。"
+				}
+			}
+			break outer
+		case opt := <-v.adjust:
+			if stop != nil {
+				stop()
+				<-encoderDone
+			}
+			if v.ctx.Err() != nil {
+				return
+			}
+			child, cancel := context.WithCancel(v.ctx)
+			stop = cancel
+			encoderDone = make(chan error, 1)
+			go func(done chan error) {
+				done <- r.session.encode(child, opt, frames, func(unit []byte) {
+					if child.Err() != nil {
+						return
+					}
+					if v.live.CompareAndSwap(false, true) && v.kind == screen {
+						r.session.enqueue(func(r *room) error {
+							if r.sources[screen] == v && v.sound && !r.audio.Disabled && !r.soundSharing {
+								r.startSound(v)
+								return r.announce()
+							}
+							return nil
+						})
+					}
+					if v.kind == camera {
+						v.pic.push(unit)
+					}
+					r.video[v.kind].send(child, unit)
+				})
+			}(encoderDone)
+		}
+	}
+	v.cancel()
+	r.session.enqueue(func(r *room) error {
+		if r.sources[v.kind] != v {
+			return nil
+		}
+		r.videoWarning = warning
+		return r.stopVideo(v.kind)
+	})
+}

@@ -34,11 +34,13 @@ func (a *app) settingsPanel(initial string, panel ui.Element) {
 		})
 		ui.OnCleanup(func() { session.SetLevels(a.levels) })
 	}
+	noise := ui.NewSignal(!p.NoiseDisabled)
 	muted := ui.NewSignal(!p.General.StartUnmuted)
 	timer := ui.NewSignal(!p.General.HideTimer)
 	confirm := ui.NewSignal(p.General.ConfirmLeave)
 	save := func() {
 		p.Speaker, p.Microphone = out.Peek(), in.Peek()
+		p.NoiseDisabled = !noise.Peek()
 		p.Levels = meeting.Levels{Input: meeting.AtPercent(int(input.Peek())), Output: meeting.AtPercent(int(output.Peek()))}
 		p.General = generalOptions{StartUnmuted: !muted.Peek(), HideTimer: !timer.Peek(), ConfirmLeave: confirm.Peek()}
 		if err := a.save(p); err != nil {
@@ -52,6 +54,7 @@ func (a *app) settingsPanel(initial string, panel ui.Element) {
 		a.general.Set(p.General)
 		next := a.audio.Peek()
 		next.Speaker, next.Microphone = p.Speaker, p.Microphone
+		next.NoiseDisabled = p.NoiseDisabled
 		a.applyAudio(next)
 		a.audioError.Set("")
 		a.errText.Set("")
@@ -80,7 +83,7 @@ func (a *app) settingsPanel(initial string, panel ui.Element) {
 				preference("显示会议时长", "在会议窗口右上角显示通话计时。", timer)
 				preference("离开会议前确认", "点击离开会议时先询问，避免误触。", confirm)
 			case audioTab:
-				a.audioSection(out, in, output, input)
+				a.audioSection(out, in, output, input, noise)
 			}
 		})
 		ui.Spacer()
@@ -107,7 +110,7 @@ func preference(title, help string, value *ui.Signal[bool]) {
 	})
 }
 
-func (a *app) audioSection(out, in *ui.Signal[string], output, input *ui.Signal[float64]) {
+func (a *app) audioSection(out, in *ui.Signal[string], output, input *ui.Signal[float64], noise *ui.Signal[bool]) {
 	refresh := ui.NewSignal(0)
 	ui.Row().Style(s.Height(34)).Children(func() {
 		ui.Text("音频设置").Style(s.FontSize(21), s.FontWeight(s.Bold))
@@ -122,11 +125,12 @@ func (a *app) audioSection(out, in *ui.Signal[string], output, input *ui.Signal[
 			deviceVolume("麦克风", "输入音量", in, list.Microphones, input)
 		})
 	})
-	hint := "音量仅在 GoMeet 中生效。100% 为原始音量。"
-	if a.audio.Peek().Disabled {
-		hint = "电脑音频已停用。保存选择后，可在音频菜单中重新启用。"
-	}
-	ui.Text(hint).Style(s.FontSize(14), s.TextColor(light))
+	ui.Row().Style(s.Gap(10), s.Height(28)).Children(func() {
+		ui.Text("麦克风降噪").Style(s.FontWeight(s.Medium))
+		ui.Text("减轻风扇和环境底噪").Style(s.TextColor(light), s.FontSize(13))
+		ui.Spacer()
+		ui.Switch(noise, "").Label("麦克风降噪")
+	})
 }
 
 func deviceVolume(title, label string, device *ui.Signal[string], list []meeting.Device, level *ui.Signal[float64]) {

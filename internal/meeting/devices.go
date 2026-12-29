@@ -20,9 +20,10 @@ import (
 // Empty IDs follow the system default. An explicit choice must still exist
 // when opened, especially for input where silently substituting is unsafe.
 type Audio struct {
-	Microphone string
-	Speaker    string
-	Disabled   bool
+	NoiseDisabled bool
+	Microphone    string
+	Speaker       string
+	Disabled      bool
 }
 
 type Device struct {

@@ -3,7 +3,6 @@ package desktop
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"image/color"
@@ -14,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ddy314/gomeet/internal/capture"
 	"github.com/ddy314/gomeet/internal/meeting"
 	"github.com/ddy314/gomeet/internal/relay"
 	"github.com/egoist/mygo"
@@ -21,16 +21,22 @@ import (
 )
 
 func loadProfile() relay.Endpoint {
-	var data []byte
-	if bundledProfile != "" {
-		data, _ = base64.StdEncoding.DecodeString(bundledProfile)
-	} else if path := os.Getenv("GOMEET_PROFILE"); path != "" {
-		data, _ = os.ReadFile(path)
-	} else if executable, err := os.Executable(); err == nil {
-		data, _ = os.ReadFile(filepath.Join(filepath.Dir(executable), "client.json"))
+	path := os.Getenv("GOMEET_PROFILE")
+	if path == "" {
+		exe, err := os.Executable()
+		if err != nil {
+			return relay.Endpoint{}
+		}
+		path = filepath.Join(filepath.Dir(exe), "client.json")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return relay.Endpoint{}
 	}
 	var endpoint relay.Endpoint
-	if json.Unmarshal(data, &endpoint) != nil {
+	d := json.NewDecoder(bytes.NewReader(data))
+	d.DisallowUnknownFields()
+	if d.Decode(&endpoint) != nil || !json.Valid(data) {
 		return relay.Endpoint{}
 	}
 	if _, err := endpoint.TLS(); err != nil {
@@ -46,11 +52,12 @@ type generalOptions struct {
 }
 
 type preferences struct {
-	Levels     meeting.Levels `json:"levels,omitzero"`
-	General    generalOptions `json:"general,omitzero"`
-	Name       string         `json:"name"`
-	Microphone string         `json:"microphone,omitempty"`
-	Speaker    string         `json:"speaker,omitempty"`
+	NoiseDisabled bool           `json:"noiseDisabled,omitempty"`
+	Levels        meeting.Levels `json:"levels,omitzero"`
+	General       generalOptions `json:"general,omitzero"`
+	Name          string         `json:"name"`
+	Microphone    string         `json:"microphone,omitempty"`
+	Speaker       string         `json:"speaker,omitempty"`
 }
 
 func Run() {
@@ -92,6 +99,7 @@ type app struct {
 	settings             *ui.Signal[string]
 	general              *ui.Signal[generalOptions]
 	audioError           *ui.Signal[string]
+	listSources          func(context.Context) ([]capture.Source, error)
 	listDevices          func() (meeting.Devices, error)
 	file                 string
 	name, input, errText *ui.Signal[string]
@@ -106,8 +114,8 @@ type app struct {
 func newApp(p preferences, file string) *app {
 	return &app{
 		levels:  p.Levels,
-		audio:   ui.NewSignal(meeting.Audio{Microphone: p.Microphone, Speaker: p.Speaker}),
-		general: ui.NewSignal(p.General), audioError: ui.NewSignal(""), listDevices: meeting.ListDevices,
+		audio:   ui.NewSignal(meeting.Audio{Microphone: p.Microphone, Speaker: p.Speaker, NoiseDisabled: p.NoiseDisabled}),
+		general: ui.NewSignal(p.General), audioError: ui.NewSignal(""), listDevices: meeting.ListDevices, listSources: capture.Sources,
 		file: file, name: ui.NewSignal(p.Name), input: ui.NewSignal(""),
 		errText: ui.NewSignal(""), settings: ui.NewSignal(""), micOn: ui.NewSignal(p.General.StartUnmuted),
 		busy: ui.NewSignal(false), inCall: ui.NewSignal(false), state: ui.NewSignal(&meeting.State{}),
@@ -116,7 +124,7 @@ func newApp(p preferences, file string) *app {
 }
 
 func (a *app) preferences() preferences {
-	return preferences{Levels: a.levels, Name: strings.TrimSpace(a.name.Peek()), Microphone: a.audio.Peek().Microphone, Speaker: a.audio.Peek().Speaker, General: a.general.Peek()}
+	return preferences{NoiseDisabled: a.audio.Peek().NoiseDisabled, Levels: a.levels, Name: strings.TrimSpace(a.name.Peek()), Microphone: a.audio.Peek().Microphone, Speaker: a.audio.Peek().Speaker, General: a.general.Peek()}
 }
 
 func (a *app) save(p preferences) error {

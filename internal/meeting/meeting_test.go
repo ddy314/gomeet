@@ -69,7 +69,7 @@ type client struct {
 	heard  atomic.Int64
 }
 
-func start(t *testing.T, config Config, hz, wantHz float64) *client {
+func start(t *testing.T, config Config, hz, wantHz float64, setup ...func(*Session)) *client {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	c := &client{Session: New(), cancel: cancel, states: make(chan State, 64), done: make(chan error, 1)}
@@ -93,6 +93,9 @@ func start(t *testing.T, config Config, hz, wantHz float64) *client {
 				c.heard.Add(1)
 			}
 		}
+	}
+	for _, f := range setup {
+		f(c.Session)
 	}
 	go func() {
 		c.done <- c.Run(ctx, config, func(s State) {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sync/atomic"
 	"time"
 
 	"github.com/ddy314/gomeet/internal/relay"
@@ -17,26 +18,36 @@ var voiceCodec = webrtc.RTPCodecCapability{
 }
 
 type signal struct {
+	Video       *videoStatus               `json:"video,omitempty"`
 	Description *webrtc.SessionDescription `json:"description,omitempty"`
 	Candidate   *webrtc.ICECandidateInit   `json:"candidate,omitempty"`
 }
 
 type peer struct {
 	Member
-	pc      *webrtc.PeerConnection
-	link    *roomLink
-	cancel  context.CancelFunc
-	meter   meter
-	pending []webrtc.ICECandidateInit
-	offerer bool
-	joined  time.Time
-	failed  bool
+	ctx          context.Context
+	video        [2]atomic.Pointer[Picture]
+	computer     atomic.Pointer[speaker]
+	stopComputer context.CancelFunc
+	play         func(context.Context, *speaker)
+	ordered      bool
+	pc           *webrtc.PeerConnection
+	link         *roomLink
+	cancel       context.CancelFunc
+	meter        meter
+	pending      []webrtc.ICECandidateInit
+	offerer      bool
+	joined       time.Time
+	failed       bool
 }
 
 func newAPI(settings webrtc.SettingEngine) (*webrtc.API, error) {
 	var codecs webrtc.MediaEngine
 	err := codecs.RegisterCodec(webrtc.RTPCodecParameters{RTPCodecCapability: voiceCodec, PayloadType: 111}, webrtc.RTPCodecTypeAudio)
 	if err != nil {
+		return nil, err
+	}
+	if err := codecs.RegisterCodec(webrtc.RTPCodecParameters{RTPCodecCapability: videoCodec, PayloadType: videoPT}, webrtc.RTPCodecTypeVideo); err != nil {
 		return nil, err
 	}
 	return webrtc.NewAPI(webrtc.WithSettingEngine(settings), webrtc.WithMediaEngine(&codecs)), nil
@@ -48,30 +59,29 @@ func (r *room) add(m Member, offerer bool) error {
 	if m.ID == "" || m.ID == r.me.ID || r.peers[m.ID] != nil || len(r.peers) >= MaxMembers-1 || !relay.ValidName(m.Name) {
 		return errors.New("会议成员信息无效")
 	}
-	link := newRoomLink(offerer, func(packet []byte) {
-		select {
-		case r.media <- message{Type: "media", To: m.ID, Packet: append([]byte(nil), packet...)}:
-		default:
-		}
-	})
+	ctx, cancel := context.WithCancel(r.ctx)
+	var soundID atomic.Uint32
+	link := newRoomLink(offerer, r.packetWriter(ctx, m.ID, &soundID))
 	var settings webrtc.SettingEngine
 	settings.SetICEUDPMux(link)
 	settings.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})
 	settings.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
 	api, err := newAPI(settings)
 	if err != nil {
+		cancel()
 		link.Close()
 		return err
 	}
 	pc, err := api.NewPeerConnection(webrtc.Configuration{})
 	if err != nil {
+		cancel()
 		link.Close()
 		return err
 	}
 	ordered := r.me.TCP || m.TCP
-	ctx, cancel := context.WithCancel(r.ctx)
-	p := &peer{Member: m, pc: pc, link: link, cancel: cancel, offerer: offerer, joined: time.Now()}
+	p := &peer{ctx: ctx, ordered: ordered, play: r.session.play, Member: m, pc: pc, link: link, cancel: cancel, offerer: offerer, joined: time.Now()}
 	r.peers[m.ID] = p
+	r.rebalance()
 	pc.OnICECandidate(func(c *webrtc.ICECandidate) {
 		if c == nil {
 			return
@@ -83,25 +93,53 @@ func (r *room) add(m Member, offerer bool) error {
 		}
 	})
 	pc.OnTrack(func(t *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
+		if t.Codec().MimeType == webrtc.MimeTypeH264 {
+			switch t.ID() {
+			case "screen":
+				readVideo(t, &p.video[screen])
+			case "camera":
+				readVideo(t, &p.video[camera])
+			}
+			return
+		}
 		if t.Codec().MimeType != webrtc.MimeTypeOpus {
 			return
+		}
+		if t.ID() == "computer" {
+			// Drain the reusable track even when no sharing session is active.
+			for {
+				packet, _, err := t.ReadRTP()
+				if err != nil {
+					return
+				}
+				if s := p.computer.Load(); s != nil {
+					s.pushPacket(packet)
+				}
+			}
 		}
 		s := newSpeaker(ctx, &p.meter, ordered)
 		go s.receive(t)
 		r.session.play(ctx, s)
 	})
-	sender, err := pc.AddTrack(r.track)
-	if err != nil {
-		return err
-	}
-	go func() {
-		buf := make([]byte, 1500)
-		for {
-			if _, _, err := sender.Read(buf); err != nil {
-				return
+	for _, track := range []webrtc.TrackLocal{r.track, r.sound, r.video[camera].track, r.video[screen].track} {
+		sender, err := pc.AddTrack(track)
+		if err != nil {
+			return err
+		}
+		if track == r.sound {
+			if enc := sender.GetParameters().Encodings; len(enc) > 0 {
+				soundID.Store(uint32(enc[0].SSRC))
 			}
 		}
-	}()
+		go func() {
+			buf := make([]byte, 1500)
+			for {
+				if _, _, err := sender.Read(buf); err != nil {
+					return
+				}
+			}
+		}()
+	}
 	if offerer {
 		desc, err := pc.CreateOffer(nil)
 		if err != nil {
@@ -121,13 +159,16 @@ func (r *room) describe(p *peer, desc webrtc.SessionDescription) error {
 	if err := p.pc.SetLocalDescription(desc); err != nil {
 		return err
 	}
-	return r.send(toPeer(p.ID, signal{Description: &desc}))
+	return r.send(toPeer(p.ID, signal{Description: &desc, Video: r.videoStatus()}))
 }
 
 func (r *room) negotiate(p *peer, data json.RawMessage) error {
 	var s signal
 	if err := json.Unmarshal(data, &s); err != nil {
 		return err
+	}
+	if s.Video != nil {
+		p.setVideo(s.Video)
 	}
 	pc := p.pc
 	if s.Candidate != nil {
@@ -163,6 +204,24 @@ func (r *room) negotiate(p *peer, data json.RawMessage) error {
 		return err
 	}
 	return r.describe(p, answer)
+}
+
+// Replacing the decoder drops pending jitter and mixer data on stop.
+func (p *peer) setComputer(active bool) {
+	if active == (p.computer.Load() != nil) {
+		return
+	}
+	if !active {
+		p.computer.Store(nil)
+		p.stopComputer()
+		p.stopComputer = nil
+		return
+	}
+	ctx, cancel := context.WithCancel(p.ctx)
+	p.stopComputer = cancel
+	s := newSpeaker(ctx, &meter{}, p.ordered)
+	p.computer.Store(s)
+	go p.play(ctx, s)
 }
 
 func (p *peer) close() {
