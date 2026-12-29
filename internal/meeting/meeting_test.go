@@ -214,7 +214,7 @@ func TestRoomLimits(t *testing.T) {
 			c.Create = i == 0
 			conn, msg, err := dial(t.Context(), invite, c)
 			if err != nil {
-				t.Fatal(err)
+				t.Fatalf("member %d of %d on %s: %v", i+1, MaxMembers, origin, err)
 			}
 			defer conn.CloseNow()
 			if len(msg.Peers) != i {

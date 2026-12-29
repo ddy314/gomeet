@@ -1,0 +1,61 @@
+name: Check GoMeet
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: mkdir dist
+      - run: go vet ./...
+      - run: go test -timeout 90s ./...
+      - name: Build Windows client
+        if: runner.os == 'Windows'
+        run: go build -trimpath -ldflags "-s -w -H windowsgui" -o dist/GoMeet.exe .
+      - name: Build Linux client
+        if: runner.os == 'Linux'
+        run: go build -trimpath -ldflags "-s -w" -o dist/gomeet .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GoMeet-${{ runner.os }}-x64
+          path: dist/
+          if-no-files-found: error
+
+  signaling:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      WRANGLER_SEND_METRICS: "false"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: worker/package-lock.json
+      - run: npm ci --prefix worker
+      - run: npm run check --prefix worker
+      - name: Exercise the Worker with Pion clients
+        run: |
+          npm run dev --prefix worker &
+          trap 'kill $! 2>/dev/null || true' EXIT
+          curl --fail --silent --show-error --retry-connrefused --retry 8 --retry-delay 2 http://127.0.0.1:8787/health
+          GOMEET_TEST_WORKER=ws://127.0.0.1:8787 go test -race -timeout 90s ./internal/meeting

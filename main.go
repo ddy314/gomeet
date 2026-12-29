@@ -1,0 +1,187 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"image/color"
+	"image/png"
+	"log"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/ddy314/gomeet/internal/meeting"
+	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/ui"
+)
+
+// Set by private builds with -ldflags "-X main.defaultServer=wss://…".
+// An explicit setting, including an empty one for LAN, takes precedence.
+var defaultServer string
+
+type preferences struct {
+	Name   string `json:"name"`
+	Server string `json:"server"`
+}
+
+func main() {
+	dir, err := os.UserConfigDir()
+	var file string
+	prefs := preferences{Server: defaultServer}
+	if err == nil {
+		file = filepath.Join(dir, "GoMeet", "settings.json")
+		if data, err := os.ReadFile(file); err == nil {
+			_ = json.Unmarshal(data, &prefs)
+		}
+	}
+	if prefs.Name == "" {
+		prefs.Name = "访客"
+	}
+	if server := os.Getenv("GOMEET_SIGNAL"); server != "" {
+		prefs.Server = server
+	}
+	mygo.App.SetName("GoMeet")
+	mygo.App.WhenReady(func() {
+		a := newApp(prefs, file)
+		win := mygo.NewWindow(mygo.WindowOptions{
+			Title: "GoMeet", Width: 1056, Height: 664, MinWidth: 800, MinHeight: 560,
+			UseContentSize: true, BackgroundColor: "#ffffff", Content: ui.View(a.view),
+		})
+		var buf bytes.Buffer
+		if png.Encode(&buf, logo.Image(128, 128, color.White)) == nil {
+			_ = win.SetIcon(buf.Bytes())
+		}
+		win.OnClosed(a.stop)
+	})
+	if err := mygo.App.Run(); err != nil {
+		log.Fatal(err)
+	}
+}
+
+type app struct {
+	file                          string
+	name, server, input, errText  *ui.Signal[string]
+	settings, micOn, busy, inCall *ui.Signal[bool]
+	state                         *ui.Signal[*meeting.State]
+	session                       *meeting.Session
+	cancel                        context.CancelFunc
+	started                       time.Time
+	now                           *ui.Signal[time.Time]
+}
+
+func newApp(p preferences, file string) *app {
+	return &app{
+		file: file, name: ui.NewSignal(p.Name), server: ui.NewSignal(p.Server), input: ui.NewSignal(""),
+		errText: ui.NewSignal(""), settings: ui.NewSignal(false), micOn: ui.NewSignal(false),
+		busy: ui.NewSignal(false), inCall: ui.NewSignal(false), state: ui.NewSignal(&meeting.State{}),
+		now: ui.NewSignal(time.Now()),
+	}
+}
+
+func (a *app) save(server string) error {
+	if a.file == "" {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(a.file), 0700); err != nil {
+		return err
+	}
+	data, err := json.Marshal(preferences{strings.TrimSpace(a.name.Peek()), server})
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(a.file, data, 0600)
+}
+
+func (a *app) stop() {
+	if a.cancel != nil {
+		a.cancel()
+	}
+	a.session = nil
+	a.cancel = nil
+}
+
+func (a *app) leave() {
+	a.stop()
+	a.busy.Set(false)
+	a.inCall.Set(false)
+	a.micOn.Set(false)
+}
+
+func (a *app) connect(create bool) {
+	if a.session != nil {
+		return
+	}
+	config := meeting.Config{Create: create, Name: a.name.Peek(), Input: a.input.Peek(), Server: a.server.Peek(), MicOn: a.micOn.Peek()}
+	if _, err := config.Resolve(); err != nil {
+		a.errText.Set(err.Error())
+		return
+	}
+	a.errText.Set("")
+	a.busy.Set(true)
+	ctx, cancel := context.WithCancel(context.Background())
+	session := meeting.New()
+	a.session, a.cancel = session, cancel
+	view := ui.Current()
+	go func() {
+		err := session.Run(ctx, config, func(state meeting.State) {
+			view.Post(func() {
+				if a.session != session {
+					return
+				}
+				if !a.inCall.Peek() {
+					a.started = time.Now()
+					a.now.Set(a.started)
+					a.busy.Set(false)
+					_ = a.save(config.Server)
+				}
+				a.state.Set(&state)
+				a.inCall.Set(true)
+			})
+		})
+		view.Post(func() {
+			if a.session != session {
+				return
+			}
+			a.leave()
+			if err != nil {
+				a.errText.Set(err.Error())
+			}
+		})
+	}()
+}
+
+func (a *app) view() {
+	c := ui.Current()
+	theme := *ui.LightTheme()
+	theme.Accent, theme.AccentHover, theme.AccentPressed = blue, blueHover, blueDown
+	theme.Text, theme.TextMuted = ink, gray
+	theme.Font = "Inter, Segoe UI, Noto Sans CJK SC, Microsoft YaHei UI, sans-serif"
+	theme.FontSize = 15
+	c.SetTheme(&theme)
+	var tick func()
+	var stop func()
+	tick = func() {
+		a.now.Set(time.Now())
+		stop = c.After(time.Second, tick)
+	}
+	stop = c.After(time.Second, tick)
+	ui.OnCleanup(func() { stop(); a.stop() })
+	ui.Show(a.inCall, a.roomView, a.home)
+}
+
+func (a *app) clock() string {
+	now := a.now.Get()
+	day := []string{"日", "一", "二", "三", "四", "五", "六"}[now.Weekday()]
+	return now.Format("15:04    1月2日") + "  周" + day
+}
+
+func (a *app) elapsed() string {
+	seconds := max(0, int(a.now.Get().Sub(a.started).Seconds()))
+	if seconds >= 3600 {
+		return fmt.Sprintf("%02d:%02d:%02d", seconds/3600, seconds/60%60, seconds%60)
+	}
+	return fmt.Sprintf("%02d:%02d", seconds/60, seconds%60)
+}
