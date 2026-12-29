@@ -1,0 +1,7 @@
+/dist/
+/gomeet
+/gomeet.exe
+node_modules/
+.wrangler/
+.dev.vars
+.env
