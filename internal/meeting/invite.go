@@ -21,6 +21,8 @@ var validCode = regexp.MustCompile("^[A-Z2-7]{12}$")
 
 type Config struct {
 	Name, Server, Input string
+	Route               string
+	Tail                TailOptions
 	Create, MicOn       bool
 	Audio               Audio
 }
@@ -73,17 +75,35 @@ func (c Config) Resolve() (Invite, error) {
 		return Invite{}, errors.New("请输入 1 至 24 个字符的昵称")
 	}
 	if c.Create {
+		if c.Tail.Enabled {
+			if err := c.Tail.Validate(); err != nil {
+				return Invite{}, err
+			}
+			return Invite{Code: rand.Text()[:12]}, nil
+		}
 		server, err := Server(c.Server)
 		return Invite{server, rand.Text()[:12]}, err
 	}
 	input := strings.TrimSpace(c.Input)
 	origin, code, full := strings.Cut(input, roomPath)
 	if !full {
+		if c.Tail.Enabled {
+			return Invite{}, errors.New("Tailscale 会议请粘贴完整邀请")
+		}
 		origin, code = c.Server, input
 	}
 	code = strings.ToUpper(strings.NewReplacer("-", "", " ", "").Replace(code))
 	if !validCode.MatchString(code) {
 		return Invite{}, errors.New("请粘贴完整邀请，或输入 12 位会议号")
+	}
+	if strings.HasPrefix(origin, tailScheme) {
+		if _, _, err := parseTailServer(origin); err != nil {
+			return Invite{}, err
+		}
+		if err := (TailOptions{ProxyPort: c.Tail.ProxyPort}).Validate(); err != nil {
+			return Invite{}, err
+		}
+		return Invite{origin, code}, nil
 	}
 	server, err := Server(origin)
 	if err != nil {

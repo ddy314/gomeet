@@ -72,7 +72,10 @@ func (a *app) roomView() {
 		ui.Row().Style(s.Height(76), s.Gap(14), s.Padding(0, 6)).Children(func() {
 			brand(white)
 			ui.Box().Style(s.Width(1), s.Height(19), s.Margin(0, 6), s.Background(s.Hex("#424b5b")))
-			if invite.Local() {
+			if invite.Tailnet() {
+				icon(tailscaleIcon, 18)
+				ui.Text("Tailscale 会议").Style(s.TextColor(mint))
+			} else if invite.Local() {
 				ui.Text("局域网会议").Style(s.TextColor(light))
 			} else {
 				ui.Text("会议号  " + invite.DisplayCode()).Style(s.TextColor(light))
@@ -114,7 +117,11 @@ func (a *app) roomView() {
 			}
 			for _, p := range state.Others {
 				if p.Status == meeting.Failed && warning == "" {
-					warning = "有成员无法直连。请尝试切换网络后重新加入。"
+					if state.Invite.Tailnet() {
+						warning = "语音未连接，请确认双方都在使用支持 Tailscale 的版本。"
+					} else {
+						warning = "有成员无法直连，请检查网络或尝试 Tailscale 会议。"
+					}
 				}
 			}
 			if warning != "" {
@@ -156,6 +163,9 @@ func (a *app) roomView() {
 		title, label := "离开会议？", "确认离开"
 		if a.state.Peek().Hosting {
 			title, label = "结束局域网会议？", "确认结束"
+			if a.state.Peek().Invite.Tailnet() {
+				title = "结束 Tailscale 会议？"
+			}
 		}
 		ui.Text(title).Style(s.FontSize(19), s.FontWeight(s.Bold))
 		if a.state.Peek().Hosting {
@@ -174,15 +184,21 @@ func waiting(state *meeting.State) {
 		avatar(state.Self, 0)
 		ui.Text("等待朋友加入").Style(s.FontSize(23), s.FontWeight(s.Semibold))
 		hint := "复制邀请发给朋友，对方粘贴到 GoMeet 即可加入"
-		if state.Invite.Local() {
+		if state.Invite.Tailnet() {
+			hint = "请将完整邀请发给可以通过 Tailscale 访问本机的朋友"
+		} else if state.Invite.Local() {
 			hint = "复制邀请发给同一局域网的朋友，对方粘贴到 GoMeet 即可加入"
 		}
 		if strings.HasPrefix(state.Invite.Server, "ws://127.") || strings.HasPrefix(state.Invite.Server, "ws://localhost:") {
 			hint = "当前是本机地址，只有这台电脑能使用此邀请"
 		}
 		ui.Text(hint).Style(s.TextColor(light), s.FontSize(14))
+		size := 14
+		if state.Invite.Tailnet() {
+			size = 12
+		}
 		ui.TextInput(ui.NewSignal(state.Invite.URL())).ReadOnly(true).Label("完整邀请").
-			Style(s.Width(s.Fill), s.MaxWidth(640), s.Height(40), s.FontSize(14), s.TextAlign(s.Center), s.Radius(10), s.BorderWidth(0), s.Background(dark), s.TextColor(light))
+			Style(s.Width(s.Fill), s.MaxWidth(716), s.Height(40), s.FontSize(size), s.TextAlign(s.Center), s.Radius(10), s.BorderWidth(0), s.Background(dark), s.TextColor(light))
 		nameTag(state.Self, true)
 	})
 }
@@ -196,7 +212,9 @@ func participant(member meeting.Participant, index int) {
 		s.Align(s.Center), s.Justify(s.Center)).Children(func() {
 		avatar(member, index)
 		nameTag(member, index == 0)
-		if member.Status != "" && member.Status != meeting.Connected {
+		if member.Status == meeting.Connected && member.Path != "" {
+			ui.Text(member.Path).Style(s.Position(s.Absolute), s.Right(14), s.Top(12), s.TextColor(mint), s.FontSize(13))
+		} else if member.Status != "" && member.Status != meeting.Connected {
 			ui.Text(member.Status).Style(s.Position(s.Absolute), s.Right(14), s.Top(12), s.TextColor(s.Hex("#ffcf91")), s.FontSize(13))
 		}
 	})

@@ -29,11 +29,13 @@ type generalOptions struct {
 }
 
 type preferences struct {
-	General    generalOptions `json:"general,omitzero"`
-	Name       string         `json:"name"`
-	Server     string         `json:"server"`
-	Microphone string         `json:"microphone,omitempty"`
-	Speaker    string         `json:"speaker,omitempty"`
+	Tail       meeting.TailOptions `json:"tailscale,omitzero"`
+	Route      string              `json:"route,omitempty"`
+	General    generalOptions      `json:"general,omitzero"`
+	Name       string              `json:"name"`
+	Server     string              `json:"server"`
+	Microphone string              `json:"microphone,omitempty"`
+	Speaker    string              `json:"speaker,omitempty"`
 }
 
 func main() {
@@ -55,6 +57,10 @@ func main() {
 	mygo.App.SetName("GoMeet")
 	mygo.App.WhenReady(func() {
 		a := newApp(prefs, file)
+		if len(os.Args) == 2 && os.Args[1] == "--setup-tailscale" {
+			a.setupTail = true
+			a.settings.Set(tailTab)
+		}
 		win := mygo.NewWindow(mygo.WindowOptions{
 			Title: "GoMeet", Width: 1056, Height: 664, MinWidth: 800, MinHeight: 560,
 			UseContentSize: true, BackgroundColor: "#131821", Content: ui.View(a.view),
@@ -71,6 +77,9 @@ func main() {
 }
 
 type app struct {
+	tail                         *ui.Signal[meeting.TailOptions]
+	setupTail                    bool
+	route                        *ui.Signal[string]
 	audio                        *ui.Signal[meeting.Audio]
 	settings                     *ui.Signal[string]
 	general                      *ui.Signal[generalOptions]
@@ -88,6 +97,7 @@ type app struct {
 
 func newApp(p preferences, file string) *app {
 	return &app{
+		tail: ui.NewSignal(p.Tail), route: ui.NewSignal(p.Route),
 		audio:   ui.NewSignal(meeting.Audio{Microphone: p.Microphone, Speaker: p.Speaker}),
 		general: ui.NewSignal(p.General), audioError: ui.NewSignal(""), listDevices: meeting.ListDevices,
 		file: file, name: ui.NewSignal(p.Name), server: ui.NewSignal(p.Server), input: ui.NewSignal(""),
@@ -98,7 +108,7 @@ func newApp(p preferences, file string) *app {
 }
 
 func (a *app) preferences() preferences {
-	return preferences{Name: strings.TrimSpace(a.name.Peek()), Server: a.server.Peek(), Microphone: a.audio.Peek().Microphone, Speaker: a.audio.Peek().Speaker, General: a.general.Peek()}
+	return preferences{Tail: a.tail.Peek(), Route: a.route.Peek(), Name: strings.TrimSpace(a.name.Peek()), Server: a.server.Peek(), Microphone: a.audio.Peek().Microphone, Speaker: a.audio.Peek().Speaker, General: a.general.Peek()}
 }
 
 func (a *app) save(p preferences) error {
@@ -135,7 +145,7 @@ func (a *app) connect(create bool) {
 	if a.session != nil {
 		return
 	}
-	config := meeting.Config{Create: create, Name: a.name.Peek(), Input: a.input.Peek(), Server: a.server.Peek(), MicOn: a.micOn.Peek(), Audio: a.audio.Peek()}
+	config := meeting.Config{Tail: a.tail.Peek(), Route: a.route.Peek(), Create: create, Name: a.name.Peek(), Input: a.input.Peek(), Server: a.server.Peek(), MicOn: a.micOn.Peek(), Audio: a.audio.Peek()}
 	if _, err := config.Resolve(); err != nil {
 		a.errText.Set(err.Error())
 		return

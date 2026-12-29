@@ -25,6 +25,7 @@ type message struct {
 	Peers  []Member        `json:"peers,omitempty"`
 	From   string          `json:"from,omitempty"`
 	To     string          `json:"to,omitempty"`
+	Packet []byte          `json:"packet,omitempty"`
 	Data   json.RawMessage `json:"data,omitempty"`
 	Muted  bool            `json:"muted"`
 	Status int             `json:"status,omitempty"`
@@ -41,13 +42,26 @@ func dial(ctx context.Context, invite Invite, c Config) (*websocket.Conn, messag
 	}
 	headers.Set("X-GoMeet-Mode", mode)
 	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	if invite.Local() {
+	target := invite.URL()
+	if invite.Tailnet() {
+		dest, transport, err := tailTransport(invite, c)
+		if err != nil {
+			return nil, message{}, err
+		}
+		target, client.Transport = dest, transport
+	} else if invite.Local() {
 		client.Transport = &http.Transport{}
 	}
-	conn, resp, err := websocket.Dial(ctx, invite.URL(), &websocket.DialOptions{HTTPHeader: headers, HTTPClient: client})
+	conn, resp, err := websocket.Dial(ctx, target, &websocket.DialOptions{HTTPHeader: headers, HTTPClient: client})
 	if err != nil {
 		if resp != nil {
 			return nil, message{}, dialError(resp.StatusCode)
+		}
+		if invite.Tailnet() {
+			if !c.Create && !c.Tail.System {
+				return nil, message{}, errors.New("无法接入 Tailscale，请检查设备共享、FlClash 混合端口和发起方 TCP 47891 入站")
+			}
+			return nil, message{}, errors.New("无法接入 Tailscale，请检查设备连接和邀请是否有效")
 		}
 		return nil, message{}, dialError(0)
 	}

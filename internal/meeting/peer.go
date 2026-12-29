@@ -4,9 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net"
 	"time"
 
+	"github.com/pion/ice/v4"
 	"github.com/pion/webrtc/v4"
 )
 
@@ -23,6 +23,7 @@ type signal struct {
 type peer struct {
 	Member
 	pc      *webrtc.PeerConnection
+	link    *tailLink
 	cancel  context.CancelFunc
 	meter   meter
 	pending []webrtc.ICECandidateInit
@@ -31,12 +32,7 @@ type peer struct {
 	failed  bool
 }
 
-func newAPI(local bool) (*webrtc.API, error) {
-	var settings webrtc.SettingEngine
-	if local {
-		settings.SetIncludeLoopbackCandidate(true)
-		settings.SetIPFilter(func(ip net.IP) bool { return ip.IsPrivate() || ip.IsLoopback() })
-	}
+func newAPI(settings webrtc.SettingEngine) (*webrtc.API, error) {
 	var codecs webrtc.MediaEngine
 	err := codecs.RegisterCodec(webrtc.RTPCodecParameters{RTPCodecCapability: voiceCodec, PayloadType: 111}, webrtc.RTPCodecTypeAudio)
 	if err != nil {
@@ -51,12 +47,32 @@ func (r *room) add(m Member, offerer bool) error {
 	if m.ID == "" || m.ID == r.me.ID || r.peers[m.ID] != nil || len(r.peers) >= MaxMembers-1 || !validName(m.Name) {
 		return errors.New("会议成员信息无效")
 	}
-	pc, err := r.api.NewPeerConnection(r.rtc)
+	api := r.api
+	var link *tailLink
+	if r.invite.Tailnet() {
+		link = newTailLink(offerer, func(packet []byte) {
+			// Never let a congested tunnel block the microphone or the other peers.
+			select {
+			case r.media <- message{Type: "tail-media", To: m.ID, Packet: append([]byte(nil), packet...)}:
+			default:
+			}
+		})
+		var settings webrtc.SettingEngine
+		settings.SetICEUDPMux(link)
+		settings.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})
+		settings.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
+		var err error
+		api, err = newAPI(settings)
+		if err != nil {
+			return err
+		}
+	}
+	pc, err := api.NewPeerConnection(r.rtc)
 	if err != nil {
 		return err
 	}
 	ctx, cancel := context.WithCancel(r.ctx)
-	p := &peer{Member: m, pc: pc, cancel: cancel, offerer: offerer, joined: time.Now()}
+	p := &peer{Member: m, pc: pc, link: link, cancel: cancel, offerer: offerer, joined: time.Now()}
 	r.peers[m.ID] = p
 	pc.OnICECandidate(func(c *webrtc.ICECandidate) {
 		if c == nil {
@@ -151,7 +167,13 @@ func (r *room) negotiate(p *peer, data json.RawMessage) error {
 	return r.describe(p, answer)
 }
 
-func (p *peer) close() { p.cancel(); p.pc.Close() }
+func (p *peer) close() {
+	p.cancel()
+	p.pc.Close()
+	if p.link != nil {
+		p.link.Close()
+	}
+}
 
 func (p *peer) status() string {
 	if p.failed {

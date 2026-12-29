@@ -24,6 +24,7 @@ type Participant struct {
 	Member
 	Speaking bool
 	Status   string
+	Path     string
 }
 
 type State struct {
@@ -73,6 +74,7 @@ type room struct {
 	rtc      webrtc.Configuration
 	track    *webrtc.TrackLocalStaticSample
 	outgoing chan message
+	media    chan message
 	me       Member
 	mic      *microphone
 	warning  string
@@ -89,7 +91,14 @@ func (s *Session) Run(parent context.Context, c Config, notify func(State)) erro
 		return err
 	}
 	hosting := invite.Server == ""
-	if hosting {
+	if hosting && c.Tail.Enabled {
+		server, stop, err := hostTail(ctx, c.Tail, invite.Code)
+		if err != nil {
+			return err
+		}
+		defer stop()
+		invite.Server = server
+	} else if hosting {
 		server, stop, err := host(ctx, localAddr(), invite.Code)
 		if err != nil {
 			return errors.New("无法在本机创建会议，请检查网络设置")
@@ -97,12 +106,16 @@ func (s *Session) Run(parent context.Context, c Config, notify func(State)) erro
 		defer stop()
 		invite.Server = server
 	}
+	settings, rtc, err := networkSettings(ctx, invite.Local() || invite.Tailnet(), c.Route)
+	if err != nil {
+		return err
+	}
 	conn, welcome, err := dial(ctx, invite, c)
 	if err != nil {
 		return err
 	}
 	defer conn.CloseNow()
-	api, err := newAPI(invite.Local())
+	api, err := newAPI(settings)
 	if err != nil {
 		return err
 	}
@@ -114,14 +127,15 @@ func (s *Session) Run(parent context.Context, c Config, notify func(State)) erro
 		ctx: ctx, session: s, audio: c.Audio, notify: notify, invite: invite, hosting: hosting, conn: conn, api: api, track: track,
 		outgoing: make(chan message, 128), me: welcome.Member, peers: make(map[string]*peer),
 	}
+	if invite.Tailnet() {
+		r.media = make(chan message, 32)
+	}
 	if s.play == nil {
 		r.mixer.wake = make(chan struct{}, 1)
 		s.play = r.mixer.play
 	}
 	defer r.mixer.close()
-	if !invite.Local() {
-		r.rtc.ICEServers = []webrtc.ICEServer{{URLs: []string{"stun:stun.cloudflare.com:3478", "stun:stun.l.google.com:19302"}}}
-	}
+	r.rtc = rtc
 	defer func() {
 		cancel()
 		if r.mic != nil {
@@ -145,14 +159,19 @@ func (s *Session) Run(parent context.Context, c Config, notify func(State)) erro
 	return r.loop()
 }
 
-func (r *room) send(msg message) error { return write(r.ctx, r.conn, msg) }
+func (r *room) send(msg message) error {
+	if (msg.Type == "tail-media" || len(msg.Packet) > 0) && !r.invite.Tailnet() {
+		return errors.New("媒体仅限 Tailscale 会议")
+	}
+	return write(r.ctx, r.conn, msg)
+}
 
 func (r *room) publish() {
 	state := State{Invite: r.invite, Self: Participant{Member: r.me}, Hosting: r.hosting, Warning: r.warning}
 	state.Self.Muted = r.mic == nil
 	state.Self.Speaking = r.mic != nil && r.mic.meter.active()
 	for _, p := range r.peers {
-		state.Others = append(state.Others, Participant{p.Member, !p.Muted && p.meter.active(), p.status()})
+		state.Others = append(state.Others, Participant{p.Member, !p.Muted && p.meter.active(), p.status(), p.path()})
 	}
 	slices.SortFunc(state.Others, func(a, b Participant) int { return strings.Compare(a.ID, b.ID) })
 	r.mixer.update(r.audio)
@@ -216,6 +235,10 @@ func (r *room) handle(msg message) error {
 	case "mute":
 		if p := r.peers[msg.From]; p != nil {
 			p.Muted = msg.Muted
+		}
+	case "tail-media":
+		if p := r.peers[msg.From]; p != nil && p.link != nil && len(msg.Packet) > 0 && len(msg.Packet) <= maxTailPacket {
+			_, _ = p.link.incoming.Write(msg.Packet, nil)
 		}
 	case "signal":
 		if p := r.peers[msg.From]; p != nil && !p.failed {
@@ -281,6 +304,11 @@ func (r *room) loop() error {
 		case cmd := <-r.session.commands:
 			err = cmd(r)
 		case <-r.mixer.wake:
+		case msg := <-r.media:
+			err = r.send(msg)
+			if err == nil {
+				continue
+			}
 		case msg := <-r.outgoing:
 			err = r.send(msg)
 		case msg, ok := <-incoming:
@@ -288,6 +316,9 @@ func (r *room) loop() error {
 				return errors.New("会议已结束或信令连接中断，请重新加入")
 			}
 			err = r.handle(msg)
+			if msg.Type == "tail-media" && err == nil {
+				continue
+			}
 		}
 		if err != nil {
 			return errors.New("会议连接异常，请重新加入")

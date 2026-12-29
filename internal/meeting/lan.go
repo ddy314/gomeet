@@ -19,6 +19,7 @@ import (
 type lanRoom struct {
 	ctx     context.Context
 	path    string
+	tail    bool
 	mu      sync.Mutex
 	members map[string]*socket
 }
@@ -34,11 +35,15 @@ func host(ctx context.Context, addr, code string) (string, func(), error) {
 	if err != nil {
 		return "", nil, err
 	}
+	return "ws://" + ln.Addr().String(), serveRoom(ctx, ln, code, false), nil
+}
+
+func serveRoom(ctx context.Context, ln net.Listener, code string, tail bool) func() {
 	ctx, cancel := context.WithCancel(ctx)
-	room := &lanRoom{ctx: ctx, path: roomPath + code, members: make(map[string]*socket)}
+	room := &lanRoom{ctx: ctx, tail: tail, path: roomPath + code, members: make(map[string]*socket)}
 	server := &http.Server{Handler: room, ReadHeaderTimeout: 5 * time.Second, MaxHeaderBytes: 8192}
 	go server.Serve(ln)
-	return "ws://" + ln.Addr().String(), func() { cancel(); server.Close() }, nil
+	return func() { cancel(); server.Close() }
 }
 
 func (r *lanRoom) ServeHTTP(w http.ResponseWriter, req *http.Request) {
@@ -130,6 +135,16 @@ func (r *lanRoom) route(s *socket, msg message) bool {
 		for _, other := range r.members {
 			if other != s {
 				other.send(message{Type: "mute", From: s.ID, Muted: s.Muted})
+			}
+		}
+	case "tail-media":
+		if !r.tail || len(msg.Packet) == 0 || len(msg.Packet) > maxTailPacket {
+			return false
+		}
+		if other := r.members[msg.To]; other != nil && other != s {
+			select {
+			case other.out <- message{Type: "tail-media", From: s.ID, Packet: msg.Packet}:
+			default:
 			}
 		}
 	case "signal":

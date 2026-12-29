@@ -24,8 +24,26 @@ func (a *app) home() {
 					ui.Row().Style(s.Margin(0, 0, 10, 0)).Children(func() {
 						ui.Text("语音会议").Style(s.FontSize(29), s.FontWeight(s.Bold), s.TextColor(foreground))
 						ui.Spacer()
-						ui.Button("").Label("网络模式").OnClick(func() { a.settings.Set(networkTab) }).Style(ghost, s.Height(34), s.Padding(0, 5), s.Gap(5), s.FontSize(13), s.FontWeight(s.Regular)).Children(func() {
-							ui.Show(func() bool { return a.server.Get() == "" }, func() { icon(wifi, 16); ui.Text("局域网") }, func() { icon(world, 16); ui.Text("在线会议") })
+						ui.Button("").Label("网络模式").OnClick(func() {
+							if a.tail.Peek().Enabled {
+								a.settings.Set(tailTab)
+							} else {
+								a.settings.Set(networkTab)
+							}
+						}).Style(ghost, s.Height(34), s.Padding(0, 5), s.Gap(5), s.FontSize(13), s.FontWeight(s.Regular)).Children(func() {
+							ui.Dynamic(func() {
+								switch {
+								case a.tail.Get().Enabled:
+									icon(tailscaleIcon, 16)
+									ui.Text("Tailscale")
+								case a.server.Get() == "":
+									icon(wifi, 16)
+									ui.Text("局域网")
+								default:
+									icon(world, 16)
+									ui.Text("在线会议")
+								}
+							})
 							icon(arrow, 14)
 						})
 					})
