@@ -2,6 +2,7 @@ package desktop
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -9,27 +10,38 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ddy314/gomeet/internal/meeting"
 	"github.com/ddy314/gomeet/internal/voice"
 	"github.com/egoist/mygo/ui"
 )
 
 func testVoice() *voice.Profile {
-	return &voice.Profile{Version: 1, Shape: [64]float32{1, -1, 1, -1, 1, -1, 1, -1}}
+	p := &voice.Profile{Version: 2, Shape: [64]float32{1, -1, 1, -1, 1, -1, 1, -1}}
+	for i := range p.Templates {
+		p.Templates[i] = p.Shape
+	}
+	return p
 }
 
 func TestVoiceSettings(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "settings.json")
-	if err := os.WriteFile(path, []byte(`{"name":"小夏"}`), 0644); err != nil {
+	if err := os.WriteFile(path, []byte(`{"name":"小夏","noiseDisabled":true}`), 0644); err != nil {
 		t.Fatal(err)
 	}
 	a := newApp(loadPreferences(path), path)
 	a.listDevices = testDevices
-	finish := make(chan struct{})
-	a.enrollVoice = func(ctx context.Context, device string, progress func(int)) (*voice.Profile, error) {
+	resume := make(chan struct{})
+	a.enrollVoice = func(ctx context.Context, device string, finish <-chan struct{}, progress func(meeting.EnrollProgress)) (*voice.Profile, error) {
 		if device != "usb" {
 			return nil, errors.New("未使用选定的麦克风")
 		}
-		progress(42)
+		progress(meeting.EnrollProgress{Seconds: meeting.EnrollMinimum - 1})
+		select {
+		case <-resume:
+			progress(meeting.EnrollProgress{Seconds: meeting.EnrollMinimum, Speaking: true})
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 		select {
 		case <-finish:
 			return testVoice(), nil
@@ -47,9 +59,15 @@ func TestVoiceSettings(t *testing.T) {
 	click(t, tt, voiceTab)
 	shot(t, tt, "voice-start")
 	click(t, tt, "开始录制")
-	waitText(t, tt, "录制中，请朗读  42%")
+	waitText(t, tt, "有效语音  7 / 60 秒")
+	waitText(t, tt, "等待说话")
+	shot(t, tt, "voice-paused")
+	_ = tt.Click("完成录制")
+	close(resume)
+	waitText(t, tt, "有效语音  8 / 60 秒")
+	waitText(t, tt, "正在说话")
 	shot(t, tt, "voice-progress")
-	close(finish)
+	click(t, tt, "完成录制")
 	waitText(t, tt, "已录制声音特征")
 	shot(t, tt, "voice-ready")
 	if a.audio.Peek().Voice != nil || loadPreferences(path).Voice != nil {
@@ -60,7 +78,7 @@ func TestVoiceSettings(t *testing.T) {
 	click(t, tt, "GPU 加速")
 	click(t, tt, "保存")
 	p := loadPreferences(path)
-	if !p.Voice.Valid() || *p.Voice != *testVoice() || !p.VoiceEnabled || !p.VoiceGPU || p.Microphone != "usb" {
+	if !p.Voice.Valid() || *p.Voice != *testVoice() || !p.VoiceEnabled || p.NoiseDisabled || !p.VoiceGPU || p.Microphone != "usb" {
 		t.Fatal(p)
 	}
 	if info, err := os.Stat(path); err != nil || (runtime.GOOS != "windows" && info.Mode().Perm() != 0600) {
@@ -72,7 +90,7 @@ func TestVoiceSettings(t *testing.T) {
 	if saved := loadPreferences(path); saved.Microphone != "mic" || !saved.Voice.Valid() || !saved.VoiceEnabled || !saved.VoiceGPU {
 		t.Fatal(saved)
 	}
-	a.enrollVoice = func(context.Context, string, func(int)) (*voice.Profile, error) {
+	a.enrollVoice = func(context.Context, string, <-chan struct{}, func(meeting.EnrollProgress)) (*voice.Profile, error) {
 		return nil, errors.New("录音太轻，请靠近麦克风后重试")
 	}
 	click(t, tt, "设置")
@@ -99,7 +117,7 @@ func TestVoiceSettings(t *testing.T) {
 	shot(t, tt, "voice-during-call")
 	click(t, tt, "个人语音增强")
 	click(t, tt, "保存")
-	if a.audio.Peek().VoiceEnabled || !loadPreferences(path).Voice.Valid() {
+	if a.audio.Peek().VoiceEnabled || a.audio.Peek().NoiseDisabled || !loadPreferences(path).Voice.Valid() {
 		t.Fatal("disable lost profile or did not apply")
 	}
 	open()
@@ -121,7 +139,7 @@ func TestVoiceSettings(t *testing.T) {
 	shot(t, tt, "voice-save-error")
 	a.file = path
 	click(t, tt, "保存")
-	if p := loadPreferences(path); p.Voice != nil || p.VoiceGPU || p.VoiceEnabled || a.audio.Peek().Voice != nil {
+	if p := loadPreferences(path); p.Voice != nil || !p.VoiceGPU || p.VoiceEnabled || p.NoiseDisabled || a.audio.Peek().Voice != nil {
 		t.Fatal(p)
 	}
 	if u := tt.Untracked(); len(u) > 0 {
@@ -132,17 +150,17 @@ func TestVoiceSettings(t *testing.T) {
 func TestVoiceCaptureCancellation(t *testing.T) {
 	a := newApp(preferences{Name: "测试"}, filepath.Join(t.TempDir(), "settings.json"))
 	stopped := make(chan struct{}, 1)
-	a.enrollVoice = func(ctx context.Context, _ string, progress func(int)) (*voice.Profile, error) {
-		progress(42)
+	a.enrollVoice = func(ctx context.Context, _ string, _ <-chan struct{}, progress func(meeting.EnrollProgress)) (*voice.Profile, error) {
+		progress(meeting.EnrollProgress{Seconds: 42, Speaking: true})
 		<-ctx.Done()
-		progress(100)
+		progress(meeting.EnrollProgress{Seconds: meeting.EnrollTarget})
 		stopped <- struct{}{}
 		return testVoice(), nil
 	}
 	tt := ui.NewTester(a.view, 800, 560)
 	record := func() {
 		click(t, tt, "开始录制")
-		waitText(t, tt, "录制中，请朗读  42%")
+		waitText(t, tt, "有效语音  42 / 60 秒")
 	}
 	checkStopped := func() {
 		t.Helper()
@@ -184,8 +202,117 @@ func TestInvalidVoiceSettings(t *testing.T) {
 			t.Fatal(err)
 		}
 		p := loadPreferences(path)
-		if p.Name != "测试" || p.Voice != nil || p.VoiceEnabled || p.VoiceGPU {
+		if p.Name != "测试" || p.Voice != nil || p.VoiceEnabled || !p.VoiceGPU {
 			t.Fatal(p)
 		}
+	}
+}
+
+func TestVoiceUnifiedModes(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settings.json")
+	old := &voice.Profile{Version: 1, Shape: testVoice().Shape}
+	legacy := preferences{Name: "小夏", Voice: old, VoiceEnabled: true, NoiseDisabled: true}
+	data, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	a := newApp(loadPreferences(path), path)
+	a.listDevices = testDevices
+	tt := ui.NewTester(a.view, 800, 560)
+	defer tt.Close()
+	check := func(noise, personal bool) {
+		t.Helper()
+		for _, p := range []preferences{a.preferences(), loadPreferences(path)} {
+			if p.NoiseDisabled == noise || p.VoiceEnabled != personal || !p.Voice.Valid() || *p.Voice != *old {
+				t.Fatalf("want denoise=%t, personal=%t; got %+v", noise, personal, p)
+			}
+		}
+	}
+	audio := func() {
+		t.Helper()
+		click(t, tt, "音频")
+		waitText(t, tt, "系统默认（内置麦克风）")
+	}
+	check(true, true)
+	click(t, tt, "设置")
+	click(t, tt, voiceTab)
+	if !tt.HasText("旧版声音特征仍可使用") {
+		t.Fatal(tt.Texts())
+	}
+	shot(t, tt, "voice-legacy")
+	audio()
+	waitText(t, tt, "关闭降噪会同时关闭个人语音增强")
+	shot(t, tt, "audio-personal")
+	click(t, tt, "麦克风降噪")
+	click(t, tt, "取消")
+	check(true, true)
+
+	click(t, tt, "设置")
+	audio()
+	click(t, tt, "麦克风降噪")
+	click(t, tt, "保存")
+	check(false, false)
+
+	click(t, tt, "设置")
+	click(t, tt, voiceTab)
+	click(t, tt, "个人语音增强")
+	audio()
+	waitText(t, tt, "关闭降噪会同时关闭个人语音增强")
+	click(t, tt, "保存")
+	check(true, true)
+
+	click(t, tt, "设置")
+	audio()
+	click(t, tt, "麦克风降噪")
+	click(t, tt, "麦克风降噪")
+	shot(t, tt, "audio-general")
+	click(t, tt, "保存")
+	check(true, false)
+}
+
+func TestVoiceAutomaticEnrollment(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settings.json")
+	a := newApp(preferences{Name: "小夏"}, path)
+	reachTarget := make(chan struct{})
+	a.enrollVoice = func(ctx context.Context, _ string, finish <-chan struct{}, progress func(meeting.EnrollProgress)) (*voice.Profile, error) {
+		progress(meeting.EnrollProgress{Seconds: 36, Speaking: true})
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-finish:
+			return nil, errors.New("unexpected manual finish")
+		case <-reachTarget:
+			progress(meeting.EnrollProgress{Seconds: meeting.EnrollTarget})
+			return testVoice(), nil
+		}
+	}
+	tt := ui.NewTester(a.view, 800, 560)
+	defer tt.Close()
+	if a.audio.Peek().NoiseDisabled || a.audio.Peek().VoiceGPU {
+		t.Fatal("default mode should be general denoising with CPU")
+	}
+	click(t, tt, "设置")
+	click(t, tt, voiceTab)
+	click(t, tt, "GPU 加速")
+	click(t, tt, "保存")
+	if p := loadPreferences(path); !p.VoiceGPU || p.NoiseDisabled || p.VoiceEnabled || p.Voice != nil {
+		t.Fatal("GPU choice should persist without a profile", p)
+	}
+	click(t, tt, "设置")
+	click(t, tt, voiceTab)
+	click(t, tt, "开始录制")
+	waitText(t, tt, "有效语音  36 / 60 秒")
+	waitText(t, tt, readingPrompts[3][0])
+	shot(t, tt, "voice-reading")
+	click(t, tt, "换一段")
+	waitText(t, tt, readingPrompts[4][0])
+	close(reachTarget)
+	waitText(t, tt, "已录制声音特征")
+	click(t, tt, "取消")
+	if p := a.preferences(); p.VoiceEnabled || p.Voice != nil || !p.VoiceGPU {
+		t.Fatal("cancel committed the new profile", p)
 	}
 }

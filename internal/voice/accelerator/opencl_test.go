@@ -49,7 +49,7 @@ func TestInvalidInput(t *testing.T) {
 	}
 	d := new(Device)
 	d.Close()
-	if d.Infer(new([2][256]float32), new([2][64]float32)) == nil {
+	if d.Infer(new([2][640]float32), new([2][128]float32), false) == nil {
 		t.Fatal("inference succeeded on a closed device")
 	}
 }
@@ -62,7 +62,8 @@ func TestTranspose(t *testing.T) {
 	packed := transpose(w)
 	// Last neuron in each layer, second input, then last bias.
 	for _, tc := range []struct{ start, inputs, outputs int }{
-		{0, 256, 192}, {49344, 192, 128}, {74048, 128, 64},
+		{0, 384, 768}, {295680, 768, 768}, {886272, 768, 64},
+		{935488, 1024, 768}, {1722688, 768, 512}, {2116416, 512, 64},
 	} {
 		i := tc.start + 2*tc.outputs - 1
 		j := tc.start + (tc.outputs-1)*tc.inputs + 1
@@ -74,12 +75,12 @@ func TestTranspose(t *testing.T) {
 }
 
 // Evaluate the original row-major matrices independently, in double precision.
-func reference(weights []float32, input [256]float32) []float64 {
+func reference(weights []float32, input [640]float32) []float64 {
 	x := make([]float64, len(input))
 	for i, f := range input {
 		x[i] = float64(f)
 	}
-	for _, width := range []int{192, 128, 64} {
+	layer := func(x []float64, width int) []float64 {
 		y := make([]float64, width)
 		for i := range y {
 			for j, f := range x {
@@ -93,9 +94,13 @@ func reference(weights []float32, input [256]float32) []float64 {
 			}
 		}
 		weights = weights[(len(x)+1)*width:]
-		x = y
+		return y
 	}
-	return x
+	trunk := layer(layer(x[:384], 768), 768)
+	generic := layer(trunk, 64)
+	conditioned := append(trunk, x[384:]...)
+	personal := layer(layer(layer(conditioned, 768), 512), 64)
+	return append(generic, personal...)
 }
 
 // GOMEET_TEST_OPENCL=1 go test -count=1 -v ./internal/voice/accelerator
@@ -106,7 +111,7 @@ func TestGPU(t *testing.T) {
 	rng := rand.New(rand.NewPCG(1, 12345))
 	weights := make([]float32, modelSize)
 	for i := range weights {
-		weights[i] = float32(rng.NormFloat64() * 0.1)
+		weights[i] = float32(rng.NormFloat64() * 0.05)
 	}
 	start := time.Now()
 	d, err := Open(weights)
@@ -114,11 +119,11 @@ func TestGPU(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer d.Close()
-	t.Logf("Open took %v", time.Since(start))
+	t.Logf("Open took %v, %d lanes per hop", time.Since(start), d.groupSize)
 
-	var input [2][256]float32
-	var output [2][64]float32
-	var maxErr float64
+	var input [2][640]float32
+	var full, generic [2][128]float32
+	var maxErr [2]float64
 	for frame := range 32 {
 		for hop := range input {
 			if frame == 0 && hop == 0 {
@@ -128,36 +133,64 @@ func TestGPU(t *testing.T) {
 				input[hop][i] = float32(rng.NormFloat64())
 			}
 		}
-		if err := d.Infer(&input, &output); err != nil {
+		if err := d.Infer(&input, &full, true); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.Infer(&input, &generic, false); err != nil {
 			t.Fatal(err)
 		}
 		for hop := range input {
-			for i, want := range reference(weights, input[hop]) {
-				diff := math.Abs(want - float64(output[hop][i]))
-				if !(diff <= 1e-5) {
-					t.Fatalf("frame %d hop %d channel %d: got %g want %g", frame, hop, i, output[hop][i], want)
+			if !slices.Equal(generic[hop][:64], full[hop][:64]) {
+				t.Fatalf("frame %d hop %d: generic mask depends on mode", frame, hop)
+			}
+			for _, v := range generic[hop][64:] {
+				if v != 0 {
+					t.Fatalf("frame %d hop %d: stale personal mask", frame, hop)
 				}
-				maxErr = max(maxErr, diff)
+			}
+			for i, want := range reference(weights, input[hop]) {
+				diff := math.Abs(want - float64(full[hop][i]))
+				if !(diff <= 1e-5) {
+					t.Fatalf("frame %d hop %d channel %d: got %g want %g", frame, hop, i, full[hop][i], want)
+				}
+				maxErr[i/64] = max(maxErr[i/64], diff)
 			}
 		}
 	}
-	t.Logf("maximum absolute error %.3g", maxErr)
-	var elapsed [100]time.Duration
+	t.Logf("maximum absolute error: generic %.3g, personal %.3g", maxErr[0], maxErr[1])
+
+	// Verify the strided path used by GPUs with smaller work-groups.
+	if d.groupSize > 256 {
+		group := d.groupSize
+		d.groupSize, d.globalSize = 256, 512
+		var small [2][128]float32
+		if err := d.Infer(&input, &small, true); err != nil {
+			t.Fatal(err)
+		}
+		if small != full {
+			t.Fatal("work-group size changed output")
+		}
+		d.groupSize, d.globalSize = group, 2*group
+	}
+
 	// Measure the microphone cadence, including driver wake-up costs.
 	ticker := time.NewTicker(20 * time.Millisecond)
 	defer ticker.Stop()
-	for i := range elapsed {
-		<-ticker.C
-		start := time.Now()
-		if err := d.Infer(&input, &output); err != nil {
-			t.Fatal(err)
+	for _, personal := range []bool{false, true} {
+		var elapsed [100]time.Duration
+		for i := range elapsed {
+			<-ticker.C
+			start := time.Now()
+			if err := d.Infer(&input, &full, personal); err != nil {
+				t.Fatal(err)
+			}
+			elapsed[i] = time.Since(start)
 		}
-		elapsed[i] = time.Since(start)
+		slices.Sort(elapsed[:])
+		t.Logf("personal=%t, one two-hop dispatch every 20 ms, 100 samples: median %v, p95 %v, max %v", personal, elapsed[49], elapsed[94], elapsed[99])
 	}
-	slices.Sort(elapsed[:])
-	t.Logf("one two-hop dispatch every 20 ms, 100 samples: median %v, p95 %v, max %v", elapsed[49], elapsed[94], elapsed[99])
 	d.Close()
-	if d.Infer(&input, &output) == nil {
+	if d.Infer(&input, &full, true) == nil {
 		t.Fatal("closed device still usable")
 	}
 }

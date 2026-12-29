@@ -5,7 +5,6 @@ import (
 	"errors"
 	"io"
 	"math"
-	"math/rand/v2"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -121,36 +120,6 @@ func TestPlaybackRecovery(t *testing.T) {
 			t.Fatal("device active while disabled")
 		}
 	})
-}
-
-func TestNoiseGainFlutter(t *testing.T) {
-	rng := rand.New(rand.NewPCG(71, 81))
-	for _, amplitude := range []float64{.002, .003, .004, .005, .006, .008, .01} {
-		var reducer noiseReducer
-		var prev, peak float64
-		var transitions int
-		for f := 0; f < 200; f++ {
-			var frame [frameSize]float32
-			for i := range frame {
-				p := 2 * math.Pi * 180 * float64(f*frameSize+i) / sampleRate
-				frame[i] = float32(amplitude*(math.Sin(p)+.55*math.Sin(3*p)+.2*math.Sin(6*p)) + .004*rng.NormFloat64())
-			}
-			reducer.apply(&frame)
-			gain := float64(reducer.bands[6].gain)
-			if f > 50 {
-				delta := math.Abs(prev - gain)
-				peak = max(peak, delta)
-				if delta > .2 {
-					transitions++
-				}
-			}
-			prev = gain
-		}
-		t.Logf("amplitude %.4f: peak %.3f transitions %d", amplitude, peak, transitions)
-		if transitions != 0 {
-			t.Errorf("abrupt gain changes at a steady signal level")
-		}
-	}
 }
 
 // A burst of three device periods followed by one consumes exactly

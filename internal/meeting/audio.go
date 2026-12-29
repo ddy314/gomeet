@@ -46,8 +46,9 @@ func (m *meter) observe(pcm []float32) {
 func (m *meter) active() bool { return time.Now().UnixMilli()-m.lastVoice.Load() < 350 }
 
 type voiceOptions struct {
-	profile *voice.Profile
-	gpu     bool
+	disabled bool
+	profile  *voice.Profile
+	gpu      bool
 }
 
 type microphone struct {
@@ -57,12 +58,10 @@ type microphone struct {
 	done  chan error
 	meter meter
 
-	noiseDisabled atomic.Bool
-	desired       atomic.Pointer[voiceOptions]
+	desired atomic.Pointer[voiceOptions]
 	// Only the capture goroutine touches filter history or GPU resources.
-	active  *voiceOptions
-	stream  *voice.Stream
-	reducer noiseReducer
+	active *voiceOptions
+	stream *voice.Stream
 }
 
 func openMicrophone(backend audiocapture.Backend, id string) (*audiocapture.Recorder, error) {
@@ -102,12 +101,11 @@ func startMic(parent context.Context, backend audiocapture.Backend, audio Audio,
 }
 
 func (m *microphone) configure(audio Audio) {
-	m.setNoiseReduction(!audio.NoiseDisabled)
-	if !audio.VoiceEnabled || !audio.Voice.Valid() {
-		m.desired.Store(nil)
-		return
+	next := voiceOptions{disabled: audio.NoiseDisabled, gpu: audio.VoiceGPU}
+	if audio.VoiceEnabled && audio.Voice.Valid() {
+		next.disabled = false
+		next.profile = audio.Voice
 	}
-	next := voiceOptions{profile: audio.Voice, gpu: audio.VoiceGPU}
 	if prev := m.desired.Load(); prev == nil || *prev != next {
 		m.desired.Store(&next)
 	}
@@ -120,27 +118,27 @@ func (m *microphone) closeStream() {
 	}
 }
 
-func (m *microphone) setNoiseReduction(enabled bool) {
-	m.noiseDisabled.Store(!enabled)
-}
-
 func (m *microphone) processInput(pcm *[frameSize]float32) {
-	if opts := m.desired.Load(); opts != m.active {
-		m.closeStream()
+	opts := m.desired.Load()
+	// Zero configuration is generic speech denoising. Switch only on
+	// frame boundaries, without reopening the microphone or encoder.
+	if opts != m.active || (m.stream == nil && opts == nil) {
+		previous := m.active
 		m.active = opts
-		m.reducer = noiseReducer{}
-		if opts != nil {
+		if opts == nil {
+			opts = &voiceOptions{}
+		}
+		if opts.disabled {
+			m.closeStream()
+		} else if m.stream != nil && opts.gpu == (previous != nil && previous.gpu) {
+			m.stream.SetProfile(opts.profile)
+		} else {
+			m.closeStream()
 			m.stream = voice.New(opts.profile, opts.gpu)
 		}
 	}
 	if m.stream != nil {
 		m.stream.Apply(pcm)
-	}
-	if !m.noiseDisabled.Load() {
-		m.reducer.apply(pcm)
-	} else {
-		// Drop filter history so re-enabling cannot replay old audio.
-		m.reducer = noiseReducer{}
 	}
 	m.input.apply(pcm[:])
 }

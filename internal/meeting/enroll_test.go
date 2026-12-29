@@ -41,7 +41,7 @@ func (s *voiceSource) Read(dst []float32) (int, error) {
 }
 
 func TestLocalVoiceEnrollment(t *testing.T) {
-	for _, stop := range []int{0, 24} {
+	for _, stop := range []int{0, 24, 100} {
 		src := &voiceSource{step: make(chan struct{}, 1), closed: make(chan struct{})}
 		src.step <- struct{}{}
 		backend := audiocapture.NewFakeBackend(nil, func(req audiocapture.StreamRequest) (audiocapture.Stream, error) {
@@ -50,25 +50,31 @@ func TestLocalVoiceEnrollment(t *testing.T) {
 			}
 			return src, nil
 		})
-		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 		last := 0
-		p, err := enrollVoice(ctx, "chosen", func(progress int) {
-			if progress != last+1 {
-				t.Fatal("progress jumped", last, progress)
+		finish := make(chan struct{})
+		p, err := enrollVoice(ctx, "chosen", finish, func(update EnrollProgress) {
+			last++
+			if update.Seconds != last*4/50 || !update.Speaking {
+				t.Fatalf("progress %d: %+v", last, update)
 			}
-			last = progress
-			if progress == stop {
-				cancel()
-			} else if progress < 100 {
+			if last == stop {
+				if update.Seconds < EnrollMinimum {
+					cancel()
+				} else {
+					close(finish)
+				}
+			} else if update.Seconds < EnrollTarget {
 				src.step <- struct{}{}
 			}
 		}, backend)
 		cancel()
-		if stop == 0 && (err != nil || !p.Valid() || last != 100) {
+		if stop == 24 {
+			if err == nil || p != nil || last != stop {
+				t.Fatal("ignored cancellation", last)
+			}
+		} else if err != nil || !p.Valid() || p.Version != 2 || (stop == 0 && last != 750) || (stop == 100 && last != 100) {
 			t.Fatal("incomplete", last, err)
-		}
-		if stop != 0 && (err == nil || p != nil || last != stop) {
-			t.Fatal("ignored cancellation", last)
 		}
 		select {
 		case <-src.closed:

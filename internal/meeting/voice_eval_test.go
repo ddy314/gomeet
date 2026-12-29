@@ -12,8 +12,23 @@ import (
 	"github.com/ddy314/gomeet/internal/voice"
 )
 
-// This optional benchmark uses distinct enrollment / test speech from
-// speakers excluded by train.py. No microphone, network or stored profile.
+// Optional offline evaluation. No device, connection or user profile.
+// The evaluation interval is identical to the original small model's.
+// Both new enrollments use a disjoint section, with the short enrollment
+// a strict prefix of the long one. Count only accepted speech frames.
+func readSpeech(t *testing.T, path string) []float32 {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	x := make([]float32, len(data)/4)
+	for i := range x {
+		x[i] = math.Float32frombits(binary.LittleEndian.Uint32(data[4*i:]))
+	}
+	return x
+}
+
 func TestHeldOutVoice(t *testing.T) {
 	dir := os.Getenv("GOMEET_VOICE_EVAL")
 	if dir == "" {
@@ -25,31 +40,47 @@ func TestHeldOutVoice(t *testing.T) {
 		t.Fatal("expected 8 validation or 40 test speakers")
 	}
 	clips := make([][]float32, n)
-	profiles := make([]*voice.Profile, n)
+	short, long := make([]*voice.Profile, n), make([]*voice.Profile, n)
 	for i := range clips {
-		data, err := os.ReadFile(filepath.Join(dir, fmt.Sprintf("%d.pcm", i)))
-		if err != nil {
-			t.Fatal(err)
-		}
-		raw := make([]float32, 19*sampleRate)
-		if len(data) != 4*len(raw) {
+		prefix := filepath.Join(dir, fmt.Sprint(i))
+		clip := readSpeech(t, prefix+".pcm")
+		if len(clip) != 19*sampleRate {
 			t.Fatal("invalid test clip")
 		}
-		for k := range raw {
-			raw[k] = math.Float32frombits(binary.LittleEndian.Uint32(data[4*k:]))
-		}
-		var e voice.Enrollment
-		for k := 0; k < 8*sampleRate; k += frameSize {
-			e.Add((*[frameSize]float32)(raw[k:]))
-		}
-		profiles[i], err = e.Profile()
-		if err != nil {
-			t.Fatalf("clip %d: %v", i, err)
-		}
-		clips[i] = raw[11*sampleRate:]
+		clips[i] = clip[11*sampleRate:]
 		matchLevel(clips[i])
+		wave := readSpeech(t, prefix+".enroll")
+		var e voice.Enrollment
+		valid := 0
+		for k := 0; k+frameSize <= len(wave); k += frameSize {
+			if !e.Add((*[frameSize]float32)(wave[k:])) {
+				continue
+			}
+			valid++
+			if valid == 50*EnrollMinimum {
+				var err error
+				short[i], err = e.Profile()
+				if err != nil {
+					t.Fatalf("short enrollment %d: %v", i, err)
+				}
+			}
+			if valid == 50*EnrollTarget {
+				break
+			}
+		}
+		var err error
+		long[i], err = e.Profile()
+		if err != nil || valid != 50*EnrollTarget {
+			t.Fatalf("long enrollment %d: %.2fs %v", i, float64(valid)/50, err)
+		}
 	}
-	var noise, speech, clean evaluation
+
+	type trial struct {
+		label string
+		i, j  int
+		bg    []float32
+	}
+	var trials []trial
 	rng := rand.New(rand.NewPCG(33, 71))
 	for i, x := range clips {
 		hiss := make([]float32, len(x))
@@ -57,21 +88,63 @@ func TestHeldOutVoice(t *testing.T) {
 			hiss[j] = float32(rng.NormFloat64() + 1.8*math.Sin(2*math.Pi*119*float64(j)/sampleRate))
 		}
 		matchLevel(hiss)
-		clean.measure(x, nil, profiles[i], profiles[(i+1)%n])
-		noise.measure(x, hiss, profiles[i], profiles[(i+1)%n])
+		trials = append(trials, trial{"clean", i, (i + 1) % n, nil}, trial{"noise", i, (i + 1) % n, hiss})
 		for j, y := range clips {
-			// All ordered validation pairs. On the untouched test split use
-			// both directions with each immediate neighbour in sorted order.
 			if i != j && (n == 8 || (i+1)%n == j || (j+1)%n == i) {
-				speech.measure(x, y, profiles[i], profiles[j])
+				trials = append(trials, trial{"other talker", i, j, y})
 			}
 		}
 	}
-	for label, v := range map[string]evaluation{"clean": clean, "noise": noise, "competing speaker": speech} {
-		n := float64(v.n)
-		t.Logf("%s (n=%d): SI-SDR dB raw %.2f, traditional %.2f, personalized+traditional %.2f, other enrollment+traditional %.2f; own beats other %d/%d; beats traditional %d/%d; mean target gain %.2f dB", label, v.n, v.raw/n, v.old/n, v.own/n, v.other/n, v.wins, v.n, v.improved, v.n, v.gain/n)
+	type results struct {
+		n, beatsGeneric, beatsWrong, beatsShort int
+		raw, generic, short, long, wrong        float64
 	}
-	if speech.own <= speech.other || speech.own <= speech.old || noise.own <= noise.old {
+	stats := make(map[string]*results)
+	for _, tc := range trials {
+		i := tc.i
+		mix := append([]float32{}, clips[i]...)
+		for k, v := range tc.bg {
+			mix[k] += v
+		}
+		r := stats[tc.label]
+		if r == nil {
+			r = new(results)
+			stats[tc.label] = r
+		}
+		filter := func(p *voice.Profile) float64 {
+			m := microphone{input: new(gain)}
+			m.configure(Audio{VoiceEnabled: p != nil, Voice: p})
+			out := append([]float32{}, mix...)
+			for k := 0; k < len(out); k += frameSize {
+				m.processInput((*[frameSize]float32)(out[k:]))
+			}
+			m.closeStream()
+			return scoreVoice(clips[i], out, voice.Delay)
+		}
+		g, a, b, w := filter(nil), filter(short[i]), filter(long[i]), filter(long[tc.j])
+		r.n++
+		r.raw += scoreVoice(clips[i], mix, 0)
+		r.generic += g
+		r.short += a
+		r.long += b
+		r.wrong += w
+		if b > g {
+			r.beatsGeneric++
+		}
+		if b > w {
+			r.beatsWrong++
+		}
+		if b > a {
+			r.beatsShort++
+		}
+	}
+	for _, label := range []string{"clean", "noise", "other talker"} {
+		v := stats[label]
+		n := float64(v.n)
+		t.Logf("%s (n=%d) SI-SDR dB: raw %.2f, generic %.2f, 8s %.2f, 60s %.2f, wrong %.2f; 60s beats generic %d, wrong %d, short %d", label, v.n, v.raw/n, v.generic/n, v.short/n, v.long/n, v.wrong/n, v.beatsGeneric, v.beatsWrong, v.beatsShort)
+	}
+	speech, noise := stats["other talker"], stats["noise"]
+	if !(speech.long > speech.wrong && speech.long > speech.generic && noise.generic > noise.raw && noise.long > noise.raw) {
 		t.Fatal("mean SI-SDR did not improve")
 	}
 }
@@ -87,54 +160,14 @@ func matchLevel(x []float32) {
 	}
 }
 
-type evaluation struct {
-	n, wins, improved          int
-	raw, old, own, other, gain float64
-}
-
-func (e *evaluation) measure(clean, bg []float32, own, other *voice.Profile) {
-	mix := append([]float32{}, clean...)
-	for i, v := range bg {
-		mix[i] += v
+func scoreVoice(clean, y []float32, delay int) float64 {
+	var xx, xy, yy float64
+	for k, v := range clean[sampleRate/4 : len(clean)-frameSize] {
+		a, b := float64(v), float64(y[k+sampleRate/4+delay])
+		xx += a * a
+		xy += a * b
+		yy += b * b
 	}
-	score := func(y []float32, delay int) (float64, float64) {
-		var xx, xy, yy float64
-		for k, v := range clean[sampleRate/4 : len(clean)-frameSize] {
-			a, b := float64(v), float64(y[k+sampleRate/4+delay])
-			xx += a * a
-			xy += a * b
-			yy += b * b
-		}
-		target := xy * xy / xx
-		return 10 * math.Log10(target/max(1e-10, yy-target)), 20 * math.Log10(math.Abs(xy/xx))
-	}
-	filter := func(profile *voice.Profile) (float64, float64) {
-		m := microphone{input: new(gain)}
-		m.configure(Audio{Voice: profile, VoiceEnabled: profile != nil})
-		out := append([]float32{}, mix...)
-		for k := 0; k < len(out); k += frameSize {
-			m.processInput((*[frameSize]float32)(out[k:]))
-		}
-		delay := noiseDelay
-		if profile != nil {
-			delay += frameSize / 2
-		}
-		return score(out, delay)
-	}
-	raw, _ := score(mix, 0)
-	old, _ := filter(nil)
-	a, g := filter(own)
-	b, _ := filter(other)
-	e.raw += raw
-	e.old += old
-	e.own += a
-	e.other += b
-	e.gain += g
-	e.n++
-	if a > old {
-		e.improved++
-	}
-	if a > b {
-		e.wins++
-	}
+	target := xy * xy / xx
+	return 10 * math.Log10(target/max(1e-10, yy-target))
 }

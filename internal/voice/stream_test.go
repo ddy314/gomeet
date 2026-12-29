@@ -40,7 +40,7 @@ func testProfile(t testing.TB) *Profile {
 func TestEnrollment(t *testing.T) {
 	p := testProfile(t)
 	data, err := json.Marshal(p)
-	if err != nil || len(data) > 1200 {
+	if err != nil || len(data) > 10000 {
 		t.Fatal("profile serialization", err)
 	}
 	var back Profile
@@ -66,7 +66,7 @@ func TestEnrollment(t *testing.T) {
 		}
 	}
 	p.Shape[10] = float32(math.NaN())
-	if New(nil, true) != nil || New(p, true) != nil {
+	if New(nil, false) == nil || New(p, true) != nil {
 		t.Fatal("invalid profile started a worker")
 	}
 }
@@ -125,12 +125,12 @@ func TestConditionedStream(t *testing.T) {
 }
 
 func TestWorkerPastDeadline(t *testing.T) {
-	g := &gpuWorker{input: make(chan [2][256]float32, 1), output: make(chan [2][64]float32), stop: make(chan struct{})}
+	g := &gpuWorker{input: make(chan gpuRequest, 1), output: make(chan [2][128]float32), stop: make(chan struct{})}
 	s := Stream{gpu: g}
-	var x [2][256]float32
+	var x [2][640]float32
 	x[1][4] = 2
 	got := s.infer(&x)
-	if s.gpu != nil || got[0] != inferCPU(&x[0]) || got[1] != inferCPU(&x[1]) {
+	if s.gpu != nil || got != new(Stream).infer(&x) {
 		t.Fatal("GPU timeout did not return current CPU output")
 	}
 	select {
@@ -145,9 +145,26 @@ func TestRealTimeVoice(t *testing.T) {
 	if os.Getenv("GOMEET_TEST_OPENCL") != "1" {
 		t.Skip("opt in to GPU test")
 	}
-	p := testProfile(t)
+	for _, mode := range []string{"generic", "personal"} {
+		t.Run(mode, func(t *testing.T) {
+			var p *Profile
+			if mode == "personal" {
+				p = testProfile(t)
+			}
+			measureStream(t, p)
+		})
+	}
+}
+
+func measureStream(t *testing.T, p *Profile) {
 	cpu, gpu := New(p, false), New(p, true)
-	defer gpu.Close()
+	defer func() {
+		gpu.Close()
+		until := time.Now().Add(3 * time.Second)
+		for len(gpuSlot) > 0 && time.Now().Before(until) {
+			time.Sleep(time.Millisecond)
+		}
+	}()
 	if gpu.gpu == nil {
 		t.Fatal("no worker")
 	}
@@ -190,12 +207,86 @@ func TestRealTimeVoice(t *testing.T) {
 }
 
 func BenchmarkStream(b *testing.B) {
-	s := New(testProfile(b), false)
+	b.Run("generic", func(b *testing.B) { benchStream(b, nil) })
+	b.Run("personal", func(b *testing.B) { benchStream(b, testProfile(b)) })
+}
+
+func benchStream(b *testing.B, p *Profile) {
+	s := New(p, false)
 	source := testFrame(4)
 	s.Apply(&source)
 	b.ReportAllocs()
 	for b.Loop() {
 		frame := source
 		s.Apply(&frame)
+	}
+}
+
+// Check the 187.5 Hz band nearest the fundamental of a steady noisy signal.
+func TestNoiseGainFlutter(t *testing.T) {
+	rng := rand.New(rand.NewPCG(71, 81))
+	for _, amplitude := range []float64{.002, .003, .004, .005, .006, .008, .01} {
+		reducer := New(nil, false)
+		var prev, peak float64
+		var transitions int
+		for f := 0; f < 200; f++ {
+			var frame [(2 * hop)]float32
+			for i := range frame {
+				p := 2 * math.Pi * 180 * float64(f*(2*hop)+i) / 48000
+				frame[i] = float32(amplitude*(math.Sin(p)+.55*math.Sin(3*p)+.2*math.Sin(6*p)) + .004*rng.NormFloat64())
+			}
+			reducer.Apply(&frame)
+			gain := float64(reducer.gain[3])
+			if f > 50 {
+				delta := math.Abs(prev - gain)
+				peak = max(peak, delta)
+				if delta > .2 {
+					transitions++
+				}
+			}
+			prev = gain
+		}
+		t.Logf("amplitude %.4f: peak %.3f transitions %d", amplitude, peak, transitions)
+		if transitions != 0 {
+			t.Errorf("abrupt gain changes at a steady signal level")
+		}
+	}
+}
+
+func TestEnrollmentTemplates(t *testing.T) {
+	rng := rand.New(rand.NewPCG(123, 45))
+	var e Enrollment
+	for range 400 {
+		var f [2 * hop]float32
+		for i := range f {
+			f[i] = float32(.05 * rng.NormFloat64())
+		}
+		if e.Add(&f) {
+			t.Fatal("steady broadband noise counted as speech")
+		}
+	}
+	p := testProfile(t)
+	if p.Templates[0] == p.Templates[1] {
+		t.Fatal("templates collapsed")
+	}
+	short, _ := json.Marshal(map[string]any{"version": 2, "shape": p.Shape, "templates": p.Templates[:7]})
+	var got Profile
+	if err := json.Unmarshal(short, &got); err != nil || got.Valid() {
+		t.Fatal("accepted incomplete template bank")
+	}
+	legacy, _ := json.Marshal(map[string]any{"version": 1, "shape": p.Shape})
+	if err := json.Unmarshal(legacy, &got); err != nil || !got.Valid() {
+		t.Fatal("legacy enrollment lost")
+	}
+	s := New(nil, false)
+	f := testFrame(1)
+	s.Apply(&f)
+	if !s.SetProfile(&got) || s.profile == nil || s.profile == &got {
+		t.Fatal("legacy snapshot")
+	}
+	clear(f[:])
+	s.Apply(&f)
+	if f == [2 * hop]float32{} || s.hops != 4 {
+		t.Fatal("profile switch discarded overlap")
 	}
 }

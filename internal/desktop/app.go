@@ -76,7 +76,10 @@ func loadPreferences(file string) preferences {
 	if data, err := os.ReadFile(file); err == nil {
 		if json.Unmarshal(data, &p) != nil || !p.Voice.Valid() {
 			// Unmarshal can partially populate the profile even on error.
-			p.Voice, p.VoiceEnabled, p.VoiceGPU = nil, false, false
+			p.Voice, p.VoiceEnabled = nil, false
+		} else if p.VoiceEnabled {
+			// Older releases allowed personal enhancement without denoising.
+			p.NoiseDisabled = false
 		}
 	}
 	return p
@@ -123,7 +126,7 @@ type app struct {
 	audioError           *ui.Signal[string]
 	listSources          func(context.Context) ([]capture.Source, error)
 	listDevices          func() (meeting.Devices, error)
-	enrollVoice          func(context.Context, string, func(int)) (*voice.Profile, error)
+	enrollVoice          func(context.Context, string, <-chan struct{}, func(meeting.EnrollProgress)) (*voice.Profile, error)
 	file                 string
 	name, input, errText *ui.Signal[string]
 	micOn, busy, inCall  *ui.Signal[bool]

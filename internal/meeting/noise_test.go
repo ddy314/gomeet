@@ -4,6 +4,8 @@ import (
 	"math"
 	"math/rand/v2"
 	"testing"
+
+	"github.com/ddy314/gomeet/internal/voice"
 )
 
 // Compare against a known clean signal, accounting for filter delay. Lower
@@ -36,7 +38,7 @@ func TestNoiseReduction(t *testing.T) {
 		}
 		mic.processInput(&frame)
 		for i, v := range frame {
-			n := start + i - noiseDelay
+			n := start + i - voice.Delay
 			if n < onset/2 {
 				continue
 			}
@@ -74,7 +76,7 @@ func TestNoiseBypass(t *testing.T) {
 	var frame [frameSize]float32
 	frame[frameSize-1] = .5
 	mic.processInput(&frame)
-	mic.setNoiseReduction(false)
+	mic.configure(Audio{NoiseDisabled: true})
 	for i := range frame {
 		frame[i] = float32(i)/frameSize - .5
 	}
@@ -83,7 +85,7 @@ func TestNoiseBypass(t *testing.T) {
 	if frame != want {
 		t.Fatal("bypass changed the input")
 	}
-	mic.setNoiseReduction(true)
+	mic.configure(Audio{})
 	clear(frame[:])
 	mic.processInput(&frame)
 	if frame != [frameSize]float32{} {
@@ -114,7 +116,9 @@ func TestNoiseVoiceAtStartup(t *testing.T) {
 			p := 2 * math.Pi * 170 * float64(f*frameSize+i) / sampleRate
 			x := .009 * (math.Sin(p) + .55*math.Sin(3*p) + .25*math.Sin(6*p))
 			frame[i] = float32(x)
-			before += x * x
+			if i < frameSize-voice.Delay || f > 0 {
+				before += x * x
+			}
 		}
 		mic.processInput(&frame)
 		for _, v := range frame {

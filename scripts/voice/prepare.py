@@ -29,7 +29,7 @@ def speech(folder, seconds):
 
 
 def features(folder):
-    wave = speech(folder, 125)
+    wave = speech(folder, 250)
     frames = np.lib.stride_tricks.sliding_window_view(wave, 960)[::480]
     freq = np.fft.rfft(frames * WINDOW, n=1024)[:, 1:161]
     power = np.add.reduceat(np.abs(freq)**2, np.cumsum([0] + WIDTHS[:-1]), axis=1)
@@ -45,7 +45,7 @@ if __name__ == '__main__':
     p.add_argument('corpus', type=Path)
     p.add_argument('cache', type=Path)
     args = p.parse_args()
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    with ThreadPoolExecutor(max_workers=2) as pool:
         banks = list(pool.map(features, speakers(args.corpus)))
     frames = min(map(len, banks))
     print(len(banks), 'speakers,', frames, 'frames each')

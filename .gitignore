@@ -11,3 +11,4 @@ server.json
 __pycache__/
 *.pcm
 *.npy
+*.enroll

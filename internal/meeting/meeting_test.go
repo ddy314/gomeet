@@ -69,12 +69,38 @@ type client struct {
 	heard  atomic.Int64
 }
 
+// Retain the test carrier and add a changing harmonic envelope. A steady
+// single-frequency oscillator is a noise source to the speech model.
+type voicedTone struct {
+	audiocapture.Stream
+	hz     float64
+	offset int
+}
+
+func (s *voicedTone) Read(dst []float32) (int, error) {
+	n, err := s.Stream.Read(dst)
+	for i := range dst[:n] {
+		phase := 2 * math.Pi * float64(s.offset+i) / sampleRate
+		p := phase * s.hz / 3
+		dst[i] = float32((1 + .28*math.Sin(4*phase)) * (float64(dst[i]) + .15*math.Sin(p) + .08*math.Sin(2*p) + .05*math.Sin(7*p)))
+	}
+	s.offset += n
+	return n, err
+}
+
 func start(t *testing.T, config Config, hz, wantHz float64, setup ...func(*Session)) *client {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	c := &client{Session: New(), cancel: cancel, states: make(chan State, 64), done: make(chan error, 1)}
 	t.Cleanup(cancel)
-	c.backend = audiocapture.NewToneBackend(hz, 0.25, audiocapture.Format{SampleRate: sampleRate, Channels: 1}, 0, true)
+	source := audiocapture.NewToneBackend(hz, 0.25, audiocapture.Format{SampleRate: sampleRate, Channels: 1}, 0, true)
+	c.backend = audiocapture.NewFakeBackend(nil, func(req audiocapture.StreamRequest) (audiocapture.Stream, error) {
+		stream, err := source.Open(req)
+		if err != nil {
+			return nil, err
+		}
+		return &voicedTone{Stream: stream, hz: hz}, nil
+	})
 	c.play = func(ctx context.Context, s *speaker) {
 		var pcm [frameSize]float32
 		for {

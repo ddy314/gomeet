@@ -18,11 +18,13 @@ import (
 var source []byte
 
 const (
-	modelSize      = (256+1)*192 + (192+1)*128 + (128+1)*64
-	deviceTypeGPU  = 1 << 2
-	memWriteOnly   = 1 << 1
-	memReadOnly    = 1 << 2
-	memCopyHostPtr = 1 << 5
+	modelSize = (384+1)*768 + (768+1)*768 + (768+1)*64 +
+		(1024+1)*768 + (768+1)*512 + (512+1)*64
+	deviceTypeGPU       = 1 << 2
+	kernelWorkGroupSize = 0x11b0
+	memWriteOnly        = 1 << 1
+	memReadOnly         = 1 << 2
+	memCopyHostPtr      = 1 << 5
 )
 
 // OpenCL 1.x ABI on x64. Handles and size_t are pointer sized, cl_int
@@ -35,6 +37,7 @@ type bindings struct {
 	CreateProgramWithSource func(uintptr, uint32, **byte, *uintptr, *int32) uintptr
 	BuildProgram            func(uintptr, uint32, *uintptr, uintptr, uintptr, uintptr) int32
 	CreateKernel            func(uintptr, string, *int32) uintptr
+	GetKernelWorkGroupInfo  func(uintptr, uintptr, uint32, uintptr, *uintptr, uintptr) int32
 	CreateBuffer            func(uintptr, uint64, uintptr, *float32, *int32) uintptr
 	SetKernelArg            func(uintptr, uint32, uintptr, *uintptr) int32
 	EnqueueWriteBuffer      func(uintptr, uintptr, uint32, uintptr, uintptr, *float32, uint32, uintptr, uintptr) int32
@@ -69,6 +72,7 @@ type Device struct {
 	context, queue, kernel uintptr
 	buffers                [3]uintptr
 	globalSize, groupSize  uintptr
+	personal               uintptr
 }
 
 func status(op string, code int32) error {
@@ -103,8 +107,8 @@ func (cl *bindings) gpu() (uintptr, error) {
 	return 0, last
 }
 
-// Open copies a 256→192→128→64 network. Each layer stores its row-major
-// [output][input] weights followed by the vector of biases.
+// Open copies the shared encoder, generic mask head and personal branch.
+// Each layer stores row-major [output][input] weights followed by biases.
 func Open(weights []float32) (*Device, error) {
 	if len(weights) != modelSize {
 		return nil, fmt.Errorf("OpenCL: expected %d weights, got %d", modelSize, len(weights))
@@ -113,7 +117,7 @@ func Open(weights []float32) (*Device, error) {
 	if err != nil {
 		return nil, fmt.Errorf("load OpenCL: %w", err)
 	}
-	d := &Device{lib: lib, globalSize: 2 * 192, groupSize: 192}
+	d := &Device{lib: lib}
 	if err := d.init(weights); err != nil {
 		d.Close()
 		return nil, err
@@ -159,6 +163,20 @@ func (d *Device) init(weights []float32) error {
 		return err
 	}
 
+	var limit uintptr
+	if err := status("query work-group size", cl.GetKernelWorkGroupInfo(d.kernel, gpu, kernelWorkGroupSize, unsafe.Sizeof(limit), &limit, 0)); err != nil {
+		return err
+	}
+	if limit == 0 {
+		return errors.New("OpenCL: invalid work-group limit")
+	}
+	// Prefer a full 768-wide layer, then a multiple of 64 within the limit.
+	d.groupSize = min(768, limit)
+	if d.groupSize >= 64 {
+		d.groupSize -= d.groupSize % 64
+	}
+	d.globalSize = 2 * d.groupSize
+
 	packed := transpose(weights)
 	for i, buf := range []struct {
 		flags uint64
@@ -166,8 +184,8 @@ func (d *Device) init(weights []float32) error {
 		data  *float32
 	}{
 		{memReadOnly | memCopyHostPtr, modelSize * 4, &packed[0]},
-		{memReadOnly, unsafe.Sizeof([2][256]float32{}), nil},
-		{memWriteOnly, unsafe.Sizeof([2][64]float32{}), nil},
+		{memReadOnly, unsafe.Sizeof([2][640]float32{}), nil},
+		{memWriteOnly, unsafe.Sizeof([2][128]float32{}), nil},
 	} {
 		d.buffers[i] = cl.CreateBuffer(d.context, buf.flags, buf.bytes, buf.data, &code)
 		if err := status("create buffer", code); err != nil {
@@ -182,8 +200,12 @@ func (d *Device) init(weights []float32) error {
 
 func transpose(weights []float32) []float32 {
 	packed := make([]float32, len(weights))
-	offset, inputs := 0, 256
-	for _, outputs := range []int{192, 128, 64} {
+	offset := 0
+	for _, layer := range [...]struct{ inputs, outputs int }{
+		{384, 768}, {768, 768}, {768, 64},
+		{1024, 768}, {768, 512}, {512, 64},
+	} {
+		inputs, outputs := layer.inputs, layer.outputs
 		for o := range outputs {
 			for i := range inputs {
 				packed[offset+i*outputs+o] = weights[offset+o*inputs+i]
@@ -192,18 +214,26 @@ func transpose(weights []float32) []float32 {
 		offset += inputs * outputs
 		copy(packed[offset:offset+outputs], weights[offset:offset+outputs])
 		offset += outputs
-		inputs = outputs
 	}
 	return packed
 }
 
 // Infer dispatches one work-group per hop of a single 20 ms audio frame.
+// The first 64 masks are always generic. The remaining 64 are zero when
+// personal is false, in which case the last three layers are skipped.
 // Blocking transfers keep the driver from retaining Go memory between calls.
-func (d *Device) Infer(input *[2][256]float32, output *[2][64]float32) error {
+func (d *Device) Infer(input *[2][640]float32, output *[2][128]float32, personal bool) error {
 	if d == nil || d.kernel == 0 || input == nil || output == nil {
 		return errors.New("OpenCL: invalid device or input/output")
 	}
 	cl := &d.cl
+	d.personal = 0
+	if personal {
+		d.personal = 1
+	}
+	if err := status("set mode", cl.SetKernelArg(d.kernel, 3, unsafe.Sizeof(d.personal), &d.personal)); err != nil {
+		return err
+	}
 	if err := status("upload", cl.EnqueueWriteBuffer(d.queue, d.buffers[1], 1, 0, unsafe.Sizeof(*input), &input[0][0], 0, 0, 0)); err != nil {
 		return err
 	}
