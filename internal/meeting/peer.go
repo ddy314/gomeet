@@ -88,7 +88,7 @@ func (r *room) add(m Member, offerer bool) error {
 		if t.Codec().MimeType != webrtc.MimeTypeOpus {
 			return
 		}
-		s := newSpeaker(ctx, &p.meter)
+		s := newSpeaker(ctx, &p.meter, p.link != nil)
 		go s.receive(t)
 		r.session.play(ctx, s)
 	})

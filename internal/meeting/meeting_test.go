@@ -39,7 +39,7 @@ func TestInvite(t *testing.T) {
 }
 
 func TestReorderAndLoss(t *testing.T) {
-	s := newSpeaker(t.Context(), &meter{})
+	s := newSpeaker(t.Context(), &meter{}, false)
 	for _, n := range []uint16{65535, 1, 0} {
 		s.queue(&rtp.Packet{Header: rtp.Header{SequenceNumber: n}})
 	}

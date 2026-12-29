@@ -19,6 +19,10 @@ const (
 	sampleRate = 48000
 	frameSize  = 960
 	frameTime  = 20 * time.Millisecond
+
+	// Allow a delayed TCP read to deliver half a second of speech at once.
+	// This is a ceiling on the backlog, not the initial playout delay.
+	tailFrames = 28
 )
 
 type meter struct{ lastVoice atomic.Int64 }
@@ -110,11 +114,22 @@ type speaker struct {
 	next     uint16
 	deadline time.Time
 	lost     int
+
+	ordered     bool
+	lastArrival time.Time
+	trimAfter   time.Time
 }
 
-func newSpeaker(ctx context.Context, m *meter) *speaker {
+func newSpeaker(ctx context.Context, m *meter, ordered bool) *speaker {
 	d, _ := opus.NewDecoderWithOutput(sampleRate, 1)
-	return &speaker{ctx: ctx, packets: make(chan *rtp.Packet, 8), decoder: d, meter: m, buffer: make(map[uint16]*rtp.Packet)}
+	capacity := 8
+	if ordered {
+		capacity = tailFrames
+	}
+	return &speaker{
+		ctx: ctx, packets: make(chan *rtp.Packet, capacity), decoder: d, meter: m,
+		buffer: make(map[uint16]*rtp.Packet), ordered: ordered,
+	}
 }
 
 func (s *speaker) receive(track *webrtc.TrackRemote) {
@@ -134,14 +149,36 @@ func (s *speaker) receive(track *webrtc.TrackRemote) {
 }
 
 func (s *speaker) queue(p *rtp.Packet) {
+	now := time.Now()
 	delta := int16(p.SequenceNumber - s.next)
-	if s.deadline.IsZero() || delta > 6 {
+	reset := delta > 6
+	if s.ordered {
+		// A burst only shifts the clock if playback actually ran dry.
+		reset = len(s.buffer) == 0 && now.After(s.deadline)
+		if now.Sub(s.lastArrival) >= 4*frameTime {
+			s.trimAfter = now.Add(5 * time.Second)
+		}
+		s.lastArrival = now
+	}
+	if s.deadline.IsZero() || reset {
 		clear(s.buffer)
 		s.next = p.SequenceNumber
-		s.deadline = time.Now().Add(2 * frameTime)
+		s.deadline = now.Add(2 * frameTime)
 		s.lost = 0
 	} else if delta < 0 {
 		return
+	} else if s.ordered && delta >= tailFrames {
+		// Slide the window instead of flushing the entire burst. A large
+		// jump with no overlap is a discontinuity, not a queue of silence.
+		s.next = p.SequenceNumber - (tailFrames - 1)
+		for seq := range s.buffer {
+			if uint16(seq-s.next) >= tailFrames {
+				delete(s.buffer, seq)
+			}
+		}
+		if len(s.buffer) == 0 {
+			s.next = p.SequenceNumber
+		}
 	}
 	s.buffer[p.SequenceNumber] = p
 }
@@ -150,7 +187,9 @@ func (s *speaker) Read(dst []float32) (int, error) {
 	if len(dst) < frameSize {
 		return 0, io.ErrShortBuffer
 	}
-	if s.deadline.IsZero() {
+	// A stalled TCP stream will deliver the pending frames in order. Wait
+	// for them without declaring packet loss or advancing the RTP sequence.
+	for s.deadline.IsZero() || (s.ordered && len(s.buffer) == 0) {
 		select {
 		case <-s.ctx.Done():
 			return 0, io.EOF
@@ -191,6 +230,13 @@ func (s *speaker) playFrame(dst []float32) int {
 		if n, err := s.decoder.DecodeToFloat32(p.Payload, dst); err == nil && n == frameSize {
 			s.lost = 0
 			s.meter.observe(dst)
+			// Once arrivals have settled, recover latency gradually during
+			// quiet passages. Shorten the PCM and its schedule together.
+			if s.ordered && len(s.buffer) >= 4 && time.Now().After(s.trimAfter) && quiet(dst) {
+				s.deadline = s.deadline.Add(-frameTime / 2)
+				s.trimAfter = time.Now().Add(200 * time.Millisecond)
+				return n / 2
+			}
 			return n
 		}
 	}
@@ -208,4 +254,13 @@ func (s *speaker) playFrame(dst []float32) int {
 		s.deadline = time.Time{}
 	}
 	return frameSize
+}
+
+func quiet(pcm []float32) bool {
+	for _, x := range pcm {
+		if x > 0.003 || x < -0.003 {
+			return false
+		}
+	}
+	return true
 }
