@@ -52,6 +52,7 @@ jobs:
           cache: npm
           cache-dependency-path: worker/package-lock.json
       - run: npm ci --prefix worker
+      - run: node --test worker/signaling.test.js
       - run: npm run check --prefix worker
       - name: Exercise the Worker with Pion clients
         run: |

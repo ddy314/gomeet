@@ -1,4 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
+import { signalingData } from "./signaling.js";
 
 const reject = status => new Response(null, { status });
 
@@ -69,8 +70,10 @@ export class Room extends DurableObject {
       this.broadcast(ws, { type: "mute", from: member.id, muted: member.muted });
     } else if (msg?.type === "signal" && typeof msg.to === "string" && msg.to !== member.id) {
       // Always derive the sender from the socket, never from client input.
+      const data = signalingData(msg.data);
+      if (!data) return ws.close(1008, "Only SDP and ICE signals are allowed");
       const target = this.members().find(peer => peer.deserializeAttachment().id === msg.to);
-      target?.send(JSON.stringify({ type: "signal", from: member.id, data: msg.data }));
+      target?.send(JSON.stringify({ type: "signal", from: member.id, data }));
     } else {
       ws.close(1008, "Unknown message");
     }
