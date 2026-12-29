@@ -46,7 +46,15 @@ func TestShareUI(t *testing.T) {
 	if !tt.HasText("停止共享") || !tt.HasText("共享电脑音频") {
 		t.Fatal(tt.Texts())
 	}
+	a.session = meeting.New()
+	click(t, tt, "停止共享")
+	a.state.Set(&state)
+	tt.Frame()
+	if !a.inCall.Peek() || a.session == nil || !tt.HasText("共享屏幕") || !tt.HasText("林溪") || tt.HasText("共享电脑音频") {
+		t.Fatal("stop sharing left the voice room", tt.Texts())
+	}
 	receiving := state
+	receiving.Others = append([]meeting.Participant(nil), state.Others...)
 	img := image.NewRGBA(image.Rect(0, 0, 1280, 720))
 	draw.Draw(img, img.Rect, image.NewUniform(color.RGBA{30, 115, 210, 255}), image.Point{}, draw.Src)
 	receiving.Others[0].Screen = meeting.NewPicture(img)
@@ -212,11 +220,23 @@ func TestScreenFullscreen(t *testing.T) {
 	tt.Key(0, ui.KeyF11)
 	check(true)
 	ended := state
-	ended.Others = nil
+	ended.Others = []meeting.Participant{who}
+	ended.Others[0].Screen = nil
 	a.state.Set(&ended)
 	tt.Frame()
-	if win.full || win.left != nil || !tt.HasText("等待朋友加入") {
+	if win.full || win.left != nil || !tt.HasText("林溪") || !tt.HasText("静音") || tt.HasText("林溪 的屏幕") {
 		t.Fatal("screen ended without restoring window", tt.Texts())
+	}
+	a.state.Set(&state)
+	tt.Frame()
+	tt.Key(0, ui.KeyF11)
+	check(true)
+	alone := state
+	alone.Others = nil
+	a.state.Set(&alone)
+	tt.Frame()
+	if win.full || win.left != nil || !tt.HasText("等待朋友加入") {
+		t.Fatal("peer left without restoring window", tt.Texts())
 	}
 	a.state.Set(&state)
 	tt.Frame()

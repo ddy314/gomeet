@@ -285,7 +285,10 @@ func (r *room) handle(msg message) error {
 			}
 		}
 	case "media":
-		if p := r.peers[msg.From]; p != nil && p.link != nil && len(msg.Packet) > 0 && len(msg.Packet) <= relay.MaxPacket {
+		if p := r.peers[msg.From]; p != nil && !p.failed && p.link != nil && len(msg.Packet) > 0 && len(msg.Packet) <= relay.MaxPacket {
+			if r.receiveVideoUpdate(p, msg.Packet) {
+				return nil
+			}
 			r.receiveMedia(p, msg.Packet)
 		}
 	case "signal":
@@ -331,7 +334,12 @@ func (r *room) loop() error {
 		case now := <-repairTick.C:
 			r.checkSpeech(now)
 			continue
-		case <-ticker.C:
+		case now := <-ticker.C:
+			for _, p := range r.peers {
+				if !p.failed && p.updates.pending != nil && !now.Before(p.updates.retry) {
+					r.sendVideoUpdate(p, now)
+				}
+			}
 		case cause := <-stopped:
 			err = r.micEnded(cause)
 		case cmd := <-r.session.commands:

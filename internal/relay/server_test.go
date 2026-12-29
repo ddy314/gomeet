@@ -1,10 +1,58 @@
 package relay
 
 import (
+	"net"
 	"testing"
+	"time"
 
 	"golang.org/x/time/rate"
 )
+
+func TestStopShareWithBackloggedVideo(t *testing.T) {
+	s := &Server{access: "test", slots: make(chan struct{}, 1), rooms: make(map[string]map[string]*participant), admissions: rate.NewLimiter(10, 20)}
+	host := &participant{Member: Member{ID: "a", Name: "A"}, out: make(chan Message, 16)}
+	if status := s.enter(host, Message{Type: "create"}); status != 0 {
+		t.Fatal(status)
+	}
+	server, client := net.Pipe()
+	s.slots <- struct{}{}
+	go s.handle(t.Context(), &Conn{tcp: server, stream: server})
+	c := &Conn{tcp: client, stream: client}
+	defer c.Close()
+	if err := c.Send(Message{Type: "join", Code: host.code, Access: s.access, Member: Member{Name: "B"}}); err != nil {
+		t.Fatal(err)
+	}
+	read := func() Message {
+		t.Helper()
+		m, err := c.Receive(2 * time.Second)
+		if err != nil {
+			t.Fatal("receiver disconnected during stop", err)
+		}
+		return m
+	}
+	welcome := read()
+	if welcome.Type != "welcome" {
+		t.Fatal(welcome.Type)
+	}
+	// Pause the reader while a video burst fills the receiver's queue.
+	peer := welcome.Member.ID
+	for range 180 {
+		s.route(host, Message{Type: "media", To: peer, Packet: make([]byte, MaxPacket)})
+	}
+	stop := []byte(`{"video":{}}`)
+	s.route(host, Message{Type: "signal", To: peer, Data: stop})
+	s.route(host, Message{Type: "mute", Muted: false})
+	m := read()
+	for m.Type == "media" {
+		m = read()
+	}
+	if m.Type != "signal" || string(m.Data) != string(stop) || m.From != host.ID {
+		t.Fatal("lost stop signal", m)
+	}
+	if m = read(); m.Type != "mute" || m.Muted || m.From != host.ID {
+		t.Fatal("lost microphone update", m)
+	}
+}
 
 func TestRooms(t *testing.T) {
 	s := &Server{rooms: make(map[string]map[string]*participant), admissions: rate.NewLimiter(10, 20)}

@@ -33,6 +33,8 @@ type participant struct {
 	out  chan Message
 }
 
+const controlReserve = 2 * MaxMembers
+
 func Listen(address string, cert tls.Certificate, access string) (*Server, error) {
 	if len(access) < 32 {
 		return nil, errors.New("missing private deployment access key")
@@ -114,7 +116,7 @@ func (s *Server) handle(parent context.Context, c *Conn) {
 	if err != nil || subtle.ConstantTimeCompare([]byte(hello.Access), []byte(s.access)) != 1 {
 		return
 	}
-	p := &participant{Member: Member{ID: rand.Text(), Name: hello.Member.Name, Muted: true, TCP: c.TCP()}, conn: c, out: make(chan Message, 64)}
+	p := &participant{Member: Member{ID: rand.Text(), Name: hello.Member.Name, Muted: true, TCP: c.TCP()}, conn: c, out: make(chan Message, 64+controlReserve)}
 	if status := s.enter(p, hello); status != 0 {
 		if c.Send(Message{Type: "error", Status: status}) == nil {
 			_, _ = c.Receive(time.Second)
@@ -253,6 +255,11 @@ func (s *Server) route(p *participant, m Message) bool {
 }
 
 func (p *participant) send(m Message) {
+	// Producers hold the room lock. Keep the FIFO order, but reserve space
+	// for control events (e.g. stop sharing and mute) during video bursts.
+	if m.Type == "media" && len(p.out) >= max(1, cap(p.out)-controlReserve) {
+		return
+	}
 	select {
 	case p.out <- m:
 	default:

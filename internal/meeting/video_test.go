@@ -3,6 +3,7 @@ package meeting
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"image"
 	"image/color"
 	"image/draw"
@@ -194,7 +195,166 @@ func measureFrames(t *testing.T, pic *Picture, size image.Point) {
 	}
 }
 func TestShareAndCamera(t *testing.T) { testVideoCall(t, relaytest.Start(t), Smooth) }
-func TestLiveVideo(t *testing.T)      { testVideoCall(t, liveEndpoint(t), FullHD) }
+
+func TestStopShareKeepsSpeech(t *testing.T) {
+	testStopShareKeepsSpeech(t, relaytest.Start(t))
+}
+
+func TestLiveStopShare(t *testing.T) {
+	testStopShareKeepsSpeech(t, liveEndpoint(t))
+}
+
+func testStopShareKeepsSpeech(t *testing.T, server relay.Endpoint) {
+	if !vcodec.Available() {
+		t.Skip("requires local FFmpeg")
+	}
+	var stops atomic.Int32
+	windowClosed := make(chan struct{})
+	a := start(t, Config{Create: true, Server: server, Name: "A", MicOn: true}, 450, 900, func(s *Session) {
+		s.capture = func(ctx context.Context, _ capture.Source, fps int, emit func(*image.RGBA)) error {
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			go func() {
+				select {
+				case <-windowClosed:
+					cancel()
+				case <-ctx.Done():
+				}
+			}()
+			paintFrames(ctx, fps, image.Pt(640, 360), false, emit)
+			return nil
+		}
+		s.encode = func(ctx context.Context, o vcodec.Options, frames <-chan *image.RGBA, emit func([]byte)) error {
+			o.Encoder = "libx264"
+			return vcodec.Encode(ctx, o, frames, emit)
+		}
+		s.writeMedia = func(conn *relay.Conn, m message) error {
+			if bytes.HasPrefix(m.Packet, []byte(videoUpdate)) && m.Packet[12] == 0 && stops.Add(1) == 1 {
+				return nil // the old relay drops media on queue overflow
+			}
+			return conn.Send(m)
+		}
+	})
+	defer a.stop(t)
+	first := a.wait(t, func(s State) bool { return !s.Self.Muted })
+	b := start(t, Config{Server: server, Name: "B", Input: first.Invite.Code, MicOn: true}, 900, 450)
+	defer b.stop(t)
+	a.waitAudio(t)
+	b.waitAudio(t)
+	for _, stop := range []func(){a.StopShare, func() { close(windowClosed) }} {
+		a.Share(capture.Source{}, Smooth, false)
+		a.wait(t, func(s State) bool { return s.Self.Screen != nil && !s.Self.ScreenPending })
+		st := b.wait(t, func(s State) bool { return len(s.Others) == 1 && s.Others[0].Screen != nil })
+		waitFrame(t, st.Others[0].Screen, false)
+		stop()
+		for _, c := range []*client{a, b} {
+			c.wait(t, func(s State) bool {
+				return s.Invite.Code == first.Invite.Code && len(s.Others) == 1 && s.Others[0].Status == Connected &&
+					s.Self.Screen == nil && s.Others[0].Screen == nil && !s.Self.Muted && !s.Others[0].Muted
+			})
+			c.waitAudio(t)
+		}
+	}
+	if stops.Load() < 3 {
+		t.Fatal("missing stop retry")
+	}
+}
+
+func TestStopShareDiscardsVideoBacklog(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	share, stop := context.WithCancel(ctx)
+	defer stop()
+	r := &room{}
+	p := &peer{}
+	p.screenID.Store(123)
+	r.video[screen].done.Store(share.Done())
+	r.video[camera].done.Store(ctx.Done())
+	started, release := make(chan struct{}), make(chan struct{})
+	sent := make(chan []byte, 4)
+	first := true
+	r.vq.start(ctx, func(m message) error {
+		if first {
+			first = false
+			close(started)
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return nil
+			}
+		}
+		sent <- m.Packet
+		return nil
+	}, func() { t.Error("video queue closed the room") })
+	write := r.packetWriter(ctx, "B", new(atomic.Uint32), false, p)
+	frame := sampleSpeech(0)
+	frame[1] = 128 | videoPT
+	write(frame)
+	<-started
+	write(frame)
+	frame[1] = videoPT
+	write(frame) // incomplete screen packet must not leak into a camera bundle
+	stop()
+	frame[1] = 128 | videoPT
+	binary.BigEndian.PutUint32(frame[8:], 456)
+	write(frame)
+	close(release)
+	for _, want := range []uint32{123, 456} {
+		select {
+		case packet := <-sent:
+			if id := binary.BigEndian.Uint32(packet[len(bundleHeader)+2+8:]); id != want {
+				t.Fatalf("sent stale screen frame: SSRC %d, want %d", id, want)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("camera packet stalled")
+		}
+	}
+}
+
+func TestVideoUpdateOrder(t *testing.T) {
+	r := &room{mixer: &mixer{}, notify: func(State) {}, media: make(chan queuedMedia, 4)}
+	p := &peer{ctx: t.Context()}
+	// The offerer may have sent an ordinary status while waiting for
+	// the answer. Honor it until the first numbered update arrives.
+	p.updates.enabled = true
+	if err := r.negotiate(p, []byte(`{"video":{"camera":true}}`)); err != nil || p.video[camera].Load() == nil {
+		t.Fatal("missed in-flight status while negotiating", err)
+	}
+	update := func(id uint64, flags byte) []byte {
+		buf := make([]byte, reliableMinimum)
+		copy(buf, videoUpdate)
+		binary.BigEndian.PutUint64(buf[4:], id)
+		buf[12] = flags
+		return buf
+	}
+	r.receiveVideoUpdate(p, update(1, 2))
+	screenPic := p.video[screen].Load()
+	if screenPic == nil {
+		t.Fatal("screen was not announced")
+	}
+	r.receiveVideoUpdate(p, update(2, 0))
+	if screenPic.ctx.Err() == nil {
+		t.Fatal("screen decoder survived stop")
+	}
+	r.receiveVideoUpdate(p, update(1, 2))
+	if err := r.negotiate(p, []byte(`{"video":{"screen":true}}`)); err != nil {
+		t.Fatal(err)
+	}
+	if p.video[screen].Load() != nil {
+		t.Fatal("late update reopened a stopped screen")
+	}
+	p.updates.sent, p.updates.pending = 2, update(2, 0)
+	r.receiveVideoUpdate(p, (<-r.media).Packet)
+	if p.updates.pending == nil {
+		t.Fatal("old acknowledgment canceled the stop retry")
+	}
+	r.receiveVideoUpdate(p, (<-r.media).Packet)
+	if p.updates.pending != nil {
+		t.Fatal("stop retry survived its acknowledgment")
+	}
+}
+
+func TestLiveVideo(t *testing.T) { testVideoCall(t, liveEndpoint(t), FullHD) }
 
 func TestLiveDetail(t *testing.T) { testVideoCall(t, liveEndpoint(t), HighDetail) }
 

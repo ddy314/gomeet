@@ -25,13 +25,17 @@ const (
 )
 
 type bundler struct {
-	mu  sync.Mutex
-	buf []byte
+	mu   sync.Mutex
+	buf  []byte
+	done <-chan struct{}
 }
 
-func (b *bundler) add(packet []byte, flush bool, send func([]byte)) {
+func (b *bundler) add(packet []byte, flush bool, done <-chan struct{}, send func([]byte)) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.done != done {
+		b.done, b.buf = done, nil // discard a partial frame on restart
+	}
 	if len(packet)+2+len(bundleHeader) > relay.MaxPacket {
 		return
 	}
@@ -94,6 +98,18 @@ func (l *roomLink) deliver(packet []byte) {
 type videoMessage struct {
 	message
 	peer context.Context
+	done <-chan struct{}
+}
+
+func (m videoMessage) current() bool {
+	select {
+	case <-m.done:
+		return false
+	case <-m.peer.Done():
+		return false
+	default:
+		return true
+	}
 }
 
 type videoQueue struct {
@@ -124,13 +140,16 @@ func (q *videoQueue) start(ctx context.Context, send func(message) error, fail f
 				case q.space <- struct{}{}:
 				default:
 				}
+				if !m.current() {
+					continue
+				}
 				if q.pace.Wait(ctx) != nil {
 					return
 				}
 				if time.Now().UnixMilli() < q.protectedUntil.Load() && reduced.Wait(ctx) != nil {
 					return
 				}
-				if m.peer.Err() != nil {
+				if !m.current() {
 					continue
 				}
 				if send(m.message) != nil {
@@ -168,14 +187,19 @@ func (m queuedMedia) current(r *room) bool {
 	return m.soundGeneration == 0 || m.soundGeneration == r.soundGeneration.Load()
 }
 
-func (r *room) packetWriter(ctx context.Context, id string, soundID *atomic.Uint32, unreliable bool, path *voicePath) func([]byte) {
-	var pack bundler
+func (r *room) packetWriter(ctx context.Context, id string, soundID *atomic.Uint32, unreliable bool, p *peer) func([]byte) {
+	var pack [2]bundler
 	var sound soundBundle
 	var repair speechRepair
 	return func(packet []byte) {
 		if len(packet) >= 12 && packet[0]>>6 == 2 && packet[1]&127 == videoPT {
-			pack.add(packet, packet[1]&128 != 0, func(b []byte) {
-				msg := videoMessage{message{Type: "media", To: id, Packet: b}, ctx}
+			kind := camera
+			if p != nil && binary.BigEndian.Uint32(packet[8:]) == p.screenID.Load() {
+				kind = screen
+			}
+			done, _ := r.video[kind].done.Load().(<-chan struct{})
+			pack[kind].add(packet, packet[1]&128 != 0, done, func(b []byte) {
+				msg := videoMessage{message{Type: "media", To: id, Packet: b}, ctx, done}
 				select {
 				case r.vq.pending <- msg:
 				default: // never delay audio when the transport is congested
@@ -195,8 +219,8 @@ func (r *room) packetWriter(ctx context.Context, id string, soundID *atomic.Uint
 				}
 			} else {
 				epoch = r.micEpoch.Load()
-				if path != nil && path.enabled.Load() {
-					packet = path.tx.encode(packet, epoch, time.Now(), unreliable)
+				if p != nil && p.voice.enabled.Load() {
+					packet = p.voice.tx.encode(packet, epoch, time.Now(), unreliable)
 					owned = true
 				} else if unreliable {
 					packet = repair.wrap(packet, epoch, time.Now())

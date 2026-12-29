@@ -2,6 +2,7 @@ package meeting
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"image"
 	"sync"
@@ -44,11 +45,72 @@ func (r *room) announce() error {
 	r.rebalance()
 	status := r.videoStatus()
 	for _, p := range r.peers {
+		if p.updates.enabled {
+			p.updates.sent++
+			buf := make([]byte, reliableMinimum)
+			copy(buf, videoUpdate)
+			binary.BigEndian.PutUint64(buf[4:], p.updates.sent)
+			for i, on := range []bool{status.Camera, status.Screen, status.Sound} {
+				if on {
+					buf[12] |= 1 << i
+				}
+			}
+			p.updates.pending = buf
+			r.sendVideoUpdate(p, time.Now())
+			continue
+		}
 		if err := r.send(toPeer(p.ID, signal{Video: status})); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// Older relays disconnect a receiver when a signal arrives behind a full
+// video queue. Media may be dropped instead. Negotiate once in SDP, then
+// send the latest snapshot on the ordered media stream until acknowledged.
+const (
+	videoUpdate = "\xf9GV2"
+	videoAck    = "\xf9GK2"
+)
+
+type videoUpdates struct {
+	enabled        bool
+	sent, received uint64
+	pending        []byte
+	retry          time.Time
+}
+
+func (r *room) sendVideoUpdate(p *peer, now time.Time) {
+	r.repairMedia(p, p.updates.pending, 0)
+	p.updates.retry = now.Add(240 * time.Millisecond)
+}
+
+func (r *room) receiveVideoUpdate(p *peer, packet []byte) bool {
+	if !p.updates.enabled || len(packet) < 12 {
+		return false
+	}
+	id := binary.BigEndian.Uint64(packet[4:])
+	switch string(packet[:4]) {
+	case videoAck:
+		if id == p.updates.sent {
+			p.updates.pending = nil
+		}
+	case videoUpdate:
+		if len(packet) != reliableMinimum || id == 0 {
+			return true
+		}
+		if id > p.updates.received {
+			p.updates.received = id
+			flags := packet[12]
+			p.setVideo(&videoStatus{Camera: flags&1 != 0, Screen: flags&2 != 0, Sound: flags&4 != 0})
+			r.publish()
+		}
+		r.repairMedia(p, binary.BigEndian.AppendUint64([]byte(videoAck), id), 0)
+	default:
+		return false
+	}
+	return true
 }
 
 func (p *peer) setVideo(status *videoStatus) {
@@ -89,11 +151,13 @@ type videoTrack struct {
 	packetizer rtp.Packetizer
 	mu         sync.Mutex
 	last       time.Time
+	done       atomic.Value // <-chan struct{} for the encoder currently writing RTP
 }
 
 func (t *videoTrack) send(ctx context.Context, q *videoQueue, unit []byte) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	t.done.Store(ctx.Done())
 	now := time.Now()
 	duration := min(time.Second, max(time.Millisecond, now.Sub(t.last)))
 	t.last = now

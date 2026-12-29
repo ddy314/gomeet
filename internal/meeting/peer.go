@@ -19,6 +19,7 @@ var voiceCodec = webrtc.RTPCodecCapability{
 
 type signal struct {
 	VoiceRepair bool                       `json:"voiceRepair,omitempty"`
+	VideoSync   bool                       `json:"videoSync,omitempty"`
 	Video       *videoStatus               `json:"video,omitempty"`
 	Description *webrtc.SessionDescription `json:"description,omitempty"`
 	Candidate   *webrtc.ICECandidateInit   `json:"candidate,omitempty"`
@@ -27,6 +28,8 @@ type signal struct {
 type peer struct {
 	Member
 	voice        voicePath
+	updates      videoUpdates
+	screenID     atomic.Uint32
 	ctx          context.Context
 	video        [2]atomic.Pointer[Picture]
 	computer     atomic.Pointer[speaker]
@@ -66,7 +69,7 @@ func (r *room) add(m Member, offerer bool) error {
 	ctx, cancel := context.WithCancel(r.ctx)
 	var soundID atomic.Uint32
 	p := &peer{ctx: ctx, Member: m, cancel: cancel, offerer: offerer, joined: time.Now(), play: r.session.play, ordered: r.me.TCP || m.TCP}
-	link := newRoomLink(offerer, r.packetWriter(ctx, m.ID, &soundID, !r.me.TCP || !m.TCP, &p.voice))
+	link := newRoomLink(offerer, r.packetWriter(ctx, m.ID, &soundID, !r.me.TCP || !m.TCP, p))
 	var settings webrtc.SettingEngine
 	settings.SetICEUDPMux(link)
 	settings.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})
@@ -131,9 +134,13 @@ func (r *room) add(m Member, offerer bool) error {
 		if err != nil {
 			return err
 		}
-		if track == r.sound {
+		if track == r.sound || track == r.video[screen].track {
 			if enc := sender.GetParameters().Encodings; len(enc) > 0 {
-				soundID.Store(uint32(enc[0].SSRC))
+				if track == r.sound {
+					soundID.Store(uint32(enc[0].SSRC))
+				} else {
+					p.screenID.Store(uint32(enc[0].SSRC))
+				}
 			}
 		}
 		go func() {
@@ -164,7 +171,7 @@ func (r *room) describe(p *peer, desc webrtc.SessionDescription) error {
 	if err := p.pc.SetLocalDescription(desc); err != nil {
 		return err
 	}
-	return r.send(toPeer(p.ID, signal{Description: &desc, Video: r.videoStatus(), VoiceRepair: true}))
+	return r.send(toPeer(p.ID, signal{Description: &desc, Video: r.videoStatus(), VoiceRepair: true, VideoSync: true}))
 }
 
 func (r *room) negotiate(p *peer, data json.RawMessage) error {
@@ -172,7 +179,7 @@ func (r *room) negotiate(p *peer, data json.RawMessage) error {
 	if err := json.Unmarshal(data, &s); err != nil {
 		return err
 	}
-	if s.Video != nil {
+	if s.Video != nil && p.updates.received == 0 {
 		p.setVideo(s.Video)
 	}
 	pc := p.pc
@@ -193,6 +200,7 @@ func (r *room) negotiate(p *peer, data json.RawMessage) error {
 		return errors.New("意外的会话描述")
 	}
 	p.voice.enabled.Store(s.VoiceRepair)
+	p.updates.enabled = s.VideoSync
 	if err := pc.SetRemoteDescription(*d); err != nil {
 		return err
 	}
