@@ -27,8 +27,8 @@ const (
 
 	// Bound TCP bursts and UDP repairs independently of startup delay.
 	streamFrames    = 28
-	datagramFrames  = 36            // 500 ms blackout plus a round trip and scheduling jitter
-	minPlayoutDelay = 2 * frameTime // wait for one redundant copy plus scheduling jitter
+	datagramFrames  = 36                      // 500 ms blackout plus a round trip and scheduling jitter
+	minPlayoutDelay = frameTime + frameTime/2 // one redundant copy plus 10 ms jitter
 	maxPlayoutDelay = 4 * frameTime
 )
 
@@ -233,15 +233,16 @@ func (r *voiceRate) update(enc *opus.Encoder, pcm []float32) error {
 // A speaker supplies real-time PCM to the room mixer. Pace the decoder: a file
 // player normally reads a second ahead, which is inappropriate for calls.
 type speaker struct {
-	ctx         context.Context
-	packets     chan *rtp.Packet
-	lastDecoded *atomic.Int64
-	decoder     opus.Decoder
-	meter       *meter
-	buffer      map[uint16]*rtp.Packet
-	next        uint16
-	deadline    time.Time
-	lost        int
+	computerSound bool // Immutable after the track is published.
+	ctx           context.Context
+	packets       chan *rtp.Packet
+	lastDecoded   *atomic.Int64
+	decoder       opus.Decoder
+	meter         *meter
+	buffer        map[uint16]*rtp.Packet
+	next          uint16
+	deadline      time.Time
+	lost          int
 
 	// All playout state belongs to the decoder goroutine.
 	timer         *time.Timer
@@ -325,14 +326,49 @@ func (s *speaker) pushPacket(packet *rtp.Packet) {
 	}
 }
 
+func (s *speaker) initialDelay() time.Duration {
+	if s.ordered || s.computerSound {
+		// TCP stalls and bundled computer audio benefit from more slack.
+		return 2 * frameTime
+	}
+	return minPlayoutDelay
+}
+
 func (s *speaker) queue(p *rtp.Packet) {
 	now := time.Now()
 	window := cap(s.packets)
 	delta := int16(p.SequenceNumber - s.next)
 	empty := len(s.buffer) == 0
-	reset := s.deadline.IsZero() || empty && (int(delta) >= window ||
-		s.ordered && now.After(s.deadline) || !s.ordered && s.lost >= 2)
 	fromPlayed := int16(p.SequenceNumber - s.playedSeq)
+	// Consecutive PLC holds can leave the cursor on the expected
+	// sequence. Its arrival should resume decoding without re-priming.
+	held := delta == 0 && fromPlayed == 1
+	reset := s.deadline.IsZero() || empty && (int(delta) >= window ||
+		s.ordered && now.After(s.deadline) || !s.ordered && s.lost >= 2 && !held)
+	if !s.ordered && delta < 0 && !s.priming && !s.deadline.IsZero() {
+		// A concealed frame is not a decoded frame. If the original arrives
+		// before later speech plays, keep it and charge the extra time to
+		// the jitter buffer. Never replay an already decoded sequence.
+		extra := -time.Duration(delta) * frameTime
+		if s.lost > 0 && !s.missedAt.IsZero() && fromPlayed == 1 && s.delay+extra <= maxPlayoutDelay {
+			s.next = p.SequenceNumber
+			s.delay += extra
+			s.target = max(s.target, s.delay)
+			s.trimAfter = now.Add(3 * time.Second)
+			s.missedAt = time.Time{}
+			delta, reset = 0, false
+		} else if s.missedSeq == p.SequenceNumber && !s.missedAt.IsZero() {
+			// Measure reordered packets even if a newer sequence has
+			// played. Neither duplicates nor permanent loss grow the target.
+			late := now.Sub(s.missedAt)
+			if late < maxPlayoutDelay {
+				extra = (late/frameTime + 1) * frameTime
+				s.target = min(maxPlayoutDelay, max(s.target, s.delay+extra))
+				s.trimAfter = now.Add(3 * time.Second)
+			}
+			s.missedAt = time.Time{}
+		}
+	}
 	if !s.playedAt.IsZero() && fromPlayed <= 0 {
 		// Ignore delayed copies even after the timer was stopped. An
 		// entirely new sequence space after a prolonged gap is a restart.
@@ -351,7 +387,7 @@ func (s *speaker) queue(p *rtp.Packet) {
 		}
 		clear(s.buffer)
 		s.next = p.SequenceNumber
-		s.delay = minPlayoutDelay
+		s.delay = s.initialDelay()
 		s.target = s.delay
 		s.missedAt = time.Time{}
 		s.deadline = now.Add(s.delay)
@@ -366,17 +402,6 @@ func (s *speaker) queue(p *rtp.Packet) {
 		}
 		s.next = p.SequenceNumber
 	} else if delta < 0 {
-		// Only an actual late arrival is evidence that more time would
-		// help. A lost packet, a duplicate or a mute cannot inflate delay.
-		if !s.ordered && s.missedSeq == p.SequenceNumber && !s.missedAt.IsZero() {
-			late := now.Sub(s.missedAt)
-			if late < maxPlayoutDelay {
-				extra := (late/frameTime + 1) * frameTime
-				s.target = min(maxPlayoutDelay, max(s.target, s.delay+extra))
-				s.trimAfter = now.Add(3 * time.Second)
-			}
-			s.missedAt = time.Time{}
-		}
 		return
 	} else if int(delta) >= window {
 		// Slide the window instead of flushing the entire burst. A large
@@ -471,11 +496,12 @@ func (s *speaker) playFrame(dst []float32) int {
 	}
 	p := s.buffer[s.next]
 	now := time.Now()
-	if p == nil && !s.ordered && s.delay+frameTime <= s.target && now.Before(s.trimAfter) {
+	if p == nil && s.lost < 2 && !s.ordered && s.delay+frameTime <= s.target && now.Before(s.trimAfter) {
 		// At a new gap, use a bounded interval of Opus loss concealment
 		// while keeping this sequence eligible. Never stall a ready frame.
 		s.delay += frameTime
 		s.deadline = s.deadline.Add(frameTime)
+		s.lost++
 		s.conceal(dst)
 		return frameSize
 	}
@@ -499,22 +525,26 @@ func (s *speaker) playFrame(dst []float32) int {
 			// After a repair burst, trim only quiet frames with consecutive
 			// packets already waiting. Shorten PCM and schedule together.
 			// A regular computer-audio bundle can contain five frames.
-			// Require a larger burst before reducing the normal cushion.
-			if len(s.buffer) >= 8 {
-				if !s.recovering && !s.ordered {
+			// For unbundled voice, also drain small repair bursts.
+			start, keep := 8, 4
+			if !s.ordered && !s.computerSound {
+				start, keep = 4, 2
+			}
+			if len(s.buffer) >= start {
+				if !s.recovering && !s.ordered && s.delay == s.initialDelay() {
 					s.trimAfter = now.Add(500 * time.Millisecond)
 				}
 				s.recovering = true
-			} else if len(s.buffer) < 4 {
+			} else if len(s.buffer) < keep {
 				s.recovering = false
 			}
-			excess := (s.ordered || s.recovering) && len(s.buffer) >= 4 &&
+			excess := (s.ordered || s.recovering) && len(s.buffer) >= keep &&
 				s.buffer[s.next] != nil && s.buffer[s.next+1] != nil
-			if !s.ordered && s.delay > minPlayoutDelay {
+			if !s.ordered && s.delay > s.initialDelay() {
 				excess = s.buffer[s.next] != nil
 			}
 			if excess && !now.Before(s.trimAfter) && quiet(dst) {
-				if !s.ordered && s.delay > minPlayoutDelay {
+				if !s.ordered && s.delay > s.initialDelay() {
 					s.delay -= frameTime / 2
 					s.target = s.delay
 				}

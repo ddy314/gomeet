@@ -42,7 +42,7 @@ func (o Options) gpuScale(camera, direct bool) string {
 		if direct && o.Encoder == "h264_nvenc" {
 			scale += ",colorspace_cuda=range=tv,setparams=range=tv"
 		}
-		scale = fmt.Sprintf("fps=%d,", o.FPS) + scale + fmt.Sprintf(",%s=%d:%d:(ow-iw)/2:(oh-ih)/2", pad, o.Width, o.Height)
+		scale = o.cameraRate() + scale + fmt.Sprintf(",%s=%d:%d:(ow-iw)/2:(oh-ih)/2", pad, o.Width, o.Height)
 	}
 	return scale + ",setsar=1"
 }

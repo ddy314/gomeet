@@ -187,13 +187,20 @@ func (o Options) outputArgs(camera bool) []string {
 	// border here would add a second letterbox on a different display.
 	scale := fmt.Sprintf("scale=%d:%d:flags=fast_bilinear:force_original_aspect_ratio=decrease:force_divisible_by=2", o.Width, o.Height)
 	if camera {
-		scale = fmt.Sprintf("fps=%d,", o.FPS) + scale + fmt.Sprintf(",pad=%d:%d:(ow-iw)/2:(oh-ih)/2", o.Width, o.Height)
+		scale = o.cameraRate() + scale + fmt.Sprintf(",pad=%d:%d:(ow-iw)/2:(oh-ih)/2", o.Width, o.Height)
 	}
 	scale += ",setsar=1,format=" + format
 	if o.Encoder == "h264_vaapi" {
 		scale += ",hwupload"
 	}
 	return o.filteredArgs(scale)
+}
+
+// The fps filter waits for the next camera frame and may repeat stale
+// pixels. Forward the first frame of each output time slot immediately.
+// Accept untimed inputs and recover if the device resets its clock.
+func (o Options) cameraRate() string {
+	return fmt.Sprintf("select='isnan(t)+isnan(prev_selected_t)+lt(t,prev_selected_t)+gt(round((t-start_t)*%[1]d),round((prev_selected_t-start_t)*%[1]d))',", o.FPS)
 }
 
 func (o Options) filteredArgs(scale string) []string {
@@ -219,7 +226,7 @@ func (o Options) codecArgs() []string {
 	// Use wall-clock PTS in addition to the frame-count GOP limit.
 	bitrate := strconv.Itoa(o.Bitrate)
 	return append(args, "-bf", "0", "-g", strconv.Itoa(o.FPS), "-force_key_frames", "expr:if(isnan(prev_forced_t),1,gte(t,prev_forced_t+1))",
-		"-b:v", bitrate, "-maxrate", bitrate, "-bufsize", strconv.Itoa(o.Bitrate/2), "-flush_packets", "1", "-f", "h264", "pipe:1")
+		"-b:v", bitrate, "-maxrate", bitrate, "-bufsize", strconv.Itoa(o.Bitrate/2), "-flush_packets", "1", "-f", encoderMux(), "pipe:1")
 }
 
 // The first frame and every forced IDR must allow a peer to join midstream.
@@ -249,10 +256,18 @@ func validProbe(data []byte) bool {
 	return err == nil && count == 3 && valid
 }
 
-// The encoder inserts AUDs before all slices of each picture. Scan each
-// byte at most once, including for large IDRs split across pipe reads.
 func readUnits(r io.Reader, emit func([]byte)) error {
-	s := bufio.NewScanner(r)
+	in := bufio.NewReaderSize(r, 64<<10)
+	head, _ := in.Peek(4)
+	if string(head) == "RIFF" {
+		return readAVI(in, "H264", func(_, _ int, unit []byte) { emit(unit) })
+	}
+	if string(head) == "--Go" {
+		return readMultipart(in, emit)
+	}
+	// Compatibility path. The encoder inserts AUDs before all slices of
+	// each picture. Scan each byte at most once, even for large IDRs.
+	s := bufio.NewScanner(in)
 	s.Buffer(make([]byte, 64<<10), maxUnit)
 	offset := 0
 	s.Split(func(data []byte, atEOF bool) (int, []byte, error) {
@@ -330,7 +345,7 @@ func encodeCamera(ctx context.Context, path string, o Options, emit func([]byte)
 		// MJPEG capture. The second attempt restores driver negotiation.
 		direct := i == 0 && o.gpuFilters && (format == "v4l2" || o.Encoder == "h264_nvenc")
 		for {
-			args := append(o.deviceArgs(), "-loglevel", "error", "-filter_threads", "4", "-f", format)
+			args := append(o.deviceArgs(), "-loglevel", "error", "-filter_threads", "4", "-probesize", "32", "-analyzeduration", "1", "-threads", "1", "-f", format)
 			args = append(args, mode...)
 			var out []string
 			if direct {
@@ -378,4 +393,32 @@ func firstCamera(output string) string {
 		}
 	}
 	return ""
+}
+
+// GStreamer multipartmux emits the AU length before each buffer. Read
+// exactly that many bytes without waiting for the next MIME boundary.
+func readMultipart(in *bufio.Reader, emit func([]byte)) error {
+	for {
+		if _, err := in.Peek(1); err == io.EOF {
+			return nil
+		} else if err != nil {
+			return err
+		}
+		var n int
+		if _, err := fmt.Fscanf(in, "--GoMeet\r\nContent-Type: video/x-h264\r\nContent-Length: %d\r\n\r\n", &n); err != nil {
+			return fmt.Errorf("invalid video part: %w", err)
+		}
+		if n < 1 || n > maxUnit {
+			return errors.New("invalid H.264 part size")
+		}
+		data := make([]byte, n)
+		if _, err := io.ReadFull(in, data); err != nil {
+			return err
+		}
+		var tail [2]byte
+		if _, err := io.ReadFull(in, tail[:]); err != nil || string(tail[:]) != "\r\n" {
+			return errors.New("invalid video part ending")
+		}
+		emit(data)
+	}
 }

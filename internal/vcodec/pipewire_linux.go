@@ -15,8 +15,9 @@ import (
 // PipeWireEncoder passes the portal's scoped socket, never the user's
 // default PipeWire connection, to a separate GStreamer process.
 type PipeWireEncoder struct {
-	path    string
-	backend string
+	path      string
+	backend   string
+	multipart bool
 }
 
 func ProbePipeWire(ctx context.Context) *PipeWireEncoder {
@@ -36,6 +37,7 @@ func ProbePipeWire(ctx context.Context) *PipeWireEncoder {
 	if err != nil || !bytes.Contains(info, []byte("keepalive-time")) {
 		return nil
 	}
+	multipart := exec.CommandContext(probe, "gst-inspect-1.0", "multipartmux").Run() == nil
 	for _, backend := range []string{"va", "cuda"} {
 		if (backend == "va" && pref == "h264_nvenc") || (backend == "cuda" && pref == "h264_vaapi") {
 			continue
@@ -44,10 +46,10 @@ func ProbePipeWire(ctx context.Context) *PipeWireEncoder {
 		// encoding and repeated headers before asking for a portal grant.
 		o := Options{Width: 640, Height: 360, FPS: 30, Bitrate: 1200000}
 		args := []string{"-q", "videotestsrc", "num-buffers=3", "pattern=black", "!", "video/x-raw,format=BGRx,width=800,height=450,framerate=30/1", "!"}
-		args = append(args, gstEncoder(o, backend, 2)...)
+		args = append(args, gstEncoder(o, backend, 2, multipart)...)
 		data, err := exec.CommandContext(probe, path, args...).Output()
 		if err == nil && validProbe(data) {
-			return &PipeWireEncoder{path: path, backend: backend}
+			return &PipeWireEncoder{path: path, backend: backend, multipart: multipart}
 		}
 	}
 	return nil
@@ -56,7 +58,7 @@ func ProbePipeWire(ctx context.Context) *PipeWireEncoder {
 // Use fixed output caps with aspect-preserving padding. A window resize
 // stays within one H.264 stream. Drop old frames before scaling, never
 // between the H.264 encoder and parser.
-func gstEncoder(o Options, backend string, gop int) []string {
+func gstEncoder(o Options, backend string, gop int, multipart bool) []string {
 	dim := fmt.Sprintf(",width=%d,height=%d,pixel-aspect-ratio=1/1,colorimetry=bt601", o.Width, o.Height)
 	rate := fmt.Sprintf("bitrate=%d", o.Bitrate/1000)
 	key := "gop-size=" + strconv.Itoa(gop)
@@ -81,7 +83,11 @@ func gstEncoder(o Options, backend string, gop int) []string {
 		args = append(args, "videoconvertscale", "add-borders=true", "!", "video/x-raw,format=I420"+dim, "!",
 			"openh264enc", "complexity=low", "rate-control=bitrate", "multi-thread=4", key, fmt.Sprintf("bitrate=%d", o.Bitrate))
 	}
-	return append(args, "!", "h264parse", "config-interval=-1", "!", "video/x-h264,stream-format=byte-stream,alignment=au", "!", "fdsink", "fd=1", "sync=false")
+	args = append(args, "!", "h264parse", "config-interval=-1", "!", "video/x-h264,stream-format=byte-stream,alignment=au", "!")
+	if multipart {
+		args = append(args, "multipartmux", "boundary=GoMeet", "!")
+	}
+	return append(args, "fdsink", "fd=1", "sync=false")
 }
 
 func (e *PipeWireEncoder) Encode(ctx context.Context, o Options, node uint32, remote func(context.Context) (*os.File, error), emit func([]byte)) error {
@@ -120,7 +126,7 @@ func (e *PipeWireEncoder) pipe(ctx context.Context, o Options, node uint32, mode
 	defer cancel()
 	args := []string{"-q", "pipewiresrc", "fd=3", fmt.Sprintf("path=%d", node), "do-timestamp=true", "keepalive-time=100",
 		"!", "queue", "max-size-buffers=2", "max-size-time=0", "max-size-bytes=0", "leaky=downstream", "!"}
-	args = append(args, gstEncoder(o, mode, min(20, o.FPS))...)
+	args = append(args, gstEncoder(o, mode, min(20, o.FPS), e.multipart)...)
 	cmd := exec.CommandContext(child, e.path, args...)
 	cmd.ExtraFiles = []*os.File{fd}
 	out, err := cmd.StdoutPipe()

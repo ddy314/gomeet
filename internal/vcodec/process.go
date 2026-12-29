@@ -66,23 +66,50 @@ func (d *diagnostics) Write(p []byte) (int, error) {
 type feeder func(context.Context, io.Writer) error
 
 func run(ctx context.Context, path string, args []string, feed feeder, drain func(io.Reader) error) error {
+	return runVideo(ctx, path, args, feed, drain, false)
+}
+
+func runVideo(ctx context.Context, path string, args []string, feed feeder, drain func(io.Reader) error, rawOutput bool) error {
 	child, cancel := context.WithCancel(ctx)
 	defer cancel()
 	cmd := command(child, path, args...)
 	var log diagnostics
 	cmd.Stderr = &log
-	out, err := cmd.StdoutPipe()
+	// Use the larger channel only on the raw side of FFmpeg. Close
+	// our copy of each child descriptor immediately so EOF and broken
+	// pipes still wake the reader and writer on process failure.
+	output := os.Pipe
+	if rawOutput {
+		output = rawPipe
+	}
+	out, stdout, err := output()
 	if err != nil {
 		return err
 	}
 	defer out.Close()
-	var in io.WriteCloser
+	cmd.Stdout = stdout
+	var stdin, in *os.File
 	if feed != nil {
-		if in, err = cmd.StdinPipe(); err != nil {
+		input := rawPipe
+		if rawOutput {
+			input = os.Pipe
+		}
+		stdin, in, err = input()
+		if err != nil {
+			stdout.Close()
 			return err
 		}
+		cmd.Stdin = stdin
 	}
-	if err := cmd.Start(); err != nil {
+	err = cmd.Start()
+	stdout.Close()
+	if stdin != nil {
+		stdin.Close()
+	}
+	if err != nil {
+		if in != nil {
+			in.Close()
+		}
 		return err
 	}
 	done := make(chan error, 1)

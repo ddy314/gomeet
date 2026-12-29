@@ -338,3 +338,65 @@ func TestYUVInput(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestSingleFrameBeforeNextCapture(t *testing.T) {
+	ctx, cancel := context.WithCancel(software(t))
+	defer cancel()
+	if encoderMux() != "avi" {
+		t.Skip("minimal FFmpeg requires Annex B delimiters")
+	}
+	for _, camera := range []bool{false, true} {
+		o := Options{Width: 320, Height: 180, FPS: 30, Encoder: "libx264", Bitrate: 1000000}
+		// Feed a single frame without EOF. Also exercise the camera
+		// rate filter using raw synthetic input, without opening a device.
+		args := o.rgbaArgs(image.Pt(o.Width, o.Height))
+		if camera {
+			args = append(args[:len(args)-len(o.outputArgs(false))], o.outputArgs(true)...)
+		}
+		received := make(chan []byte, 1)
+		done := make(chan error, 1)
+		child, stop := context.WithCancel(ctx)
+		go func() {
+			done <- run(child, Path(), args, func(ctx context.Context, w io.Writer) error {
+				if err := writeFrame(w, redImage(o.Width, o.Height)); err != nil {
+					return err
+				}
+				<-ctx.Done()
+				return ctx.Err()
+			}, func(r io.Reader) error {
+				return readUnits(r, func(b []byte) { received <- b })
+			})
+		}()
+		select {
+		case b := <-received:
+			stop()
+			if !independentUnit(b) {
+				t.Fatal("not a complete IDR")
+			}
+		case err := <-done:
+			stop()
+			t.Fatalf("unexpected early exit, camera=%t: %v", camera, err)
+		case <-time.After(3 * time.Second):
+			stop()
+			t.Fatalf("waited for the next frame, camera=%t", camera)
+		}
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestMultipartUnits(t *testing.T) {
+	header := "--GoMeet\r\nContent-Type: video/x-h264\r\nContent-Length: "
+	good := header + "5\r\n\r\n\x00\x00\x01\x65\x20\r\n"
+	var units [][]byte
+	err := readUnits(iotest.OneByteReader(strings.NewReader(good+good)), func(b []byte) { units = append(units, b) })
+	if err != nil || len(units) != 2 || !bytes.Equal(units[0], []byte{0, 0, 1, 0x65, 0x20}) {
+		t.Fatalf("unexpected units %x: %v", units, err)
+	}
+	for _, bad := range []string{header + "-1\r\n\r\n", header + "16777217\r\n\r\n", good[:len(good)-1], good[:len(good)-4]} {
+		if readUnits(strings.NewReader(bad), func([]byte) { t.Error("accepted invalid part") }) == nil {
+			t.Fatal("expected an error")
+		}
+	}
+}

@@ -289,6 +289,25 @@ func (r *room) stopVideo(kind int) error {
 	return r.announce()
 }
 
+// Anchor capture to a running deadline. Measuring from the previous
+// callback drops an entire frame after even a short scheduling delay.
+type captureClock struct {
+	next   time.Time
+	period time.Duration
+}
+
+func (c *captureClock) accept(now time.Time, fps int32) bool {
+	period := time.Second / time.Duration(max(1, fps))
+	if c.period != period || now.Sub(c.next) > period/2 {
+		c.period, c.next = period, now
+	}
+	if now.Add(period / 4).Before(c.next) {
+		return false
+	}
+	c.next = c.next.Add(period)
+	return true
+}
+
 func (v *publisher) run(r *room) {
 	var direct capture.Direct
 	var frames chan *image.RGBA
@@ -313,16 +332,14 @@ func (v *publisher) run(r *room) {
 		frames = make(chan *image.RGBA, 1)
 		fps := options(screen, v.quality, 1, false).FPS
 		go func() {
-			var last time.Time
+			var clock captureClock
 			captureDone <- input(v.ctx, v.src, fps, func(img *image.RGBA) {
 				if img == nil || v.ctx.Err() != nil {
 					return
 				}
-				now := time.Now()
-				if last.Add(time.Second/time.Duration(max(1, v.fps.Load())) - time.Millisecond).After(now) {
+				if !clock.accept(time.Now(), v.fps.Load()) {
 					return
 				}
-				last = now
 				v.pic.latest.Store(img)
 				select {
 				case <-frames:

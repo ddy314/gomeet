@@ -44,6 +44,24 @@ func paintFrames(ctx context.Context, fps int, size image.Point, camera bool, em
 	}
 }
 
+func computerTone(ctx context.Context, emit func([]float32)) error {
+	var pcm [frameSize]float32
+	for i := range pcm {
+		pcm[i] = .18 * float32(math.Sin(2*math.Pi*750*float64(i)/sampleRate))
+	}
+	tick := time.NewTicker(frameTime)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-tick.C:
+			emit(pcm[:480])
+			emit(pcm[480:])
+		}
+	}
+}
+
 func testVideoCall(t *testing.T, server relay.Endpoint, quality Quality) {
 	if !vcodec.Available() {
 		t.Skip("requires local FFmpeg")
@@ -60,21 +78,7 @@ func testVideoCall(t *testing.T, server relay.Endpoint, quality Quality) {
 		s.loopback = func(ctx context.Context, emit func([]float32)) error {
 			starts.Add(1)
 			defer func() { stopped <- struct{}{} }()
-			var pcm [frameSize]float32
-			for i := range pcm {
-				pcm[i] = .18 * float32(math.Sin(2*math.Pi*750*float64(i)/sampleRate))
-			}
-			tick := time.NewTicker(frameTime)
-			defer tick.Stop()
-			for {
-				select {
-				case <-ctx.Done():
-					return ctx.Err()
-				case <-tick.C:
-					emit(pcm[:480])
-					emit(pcm[480:])
-				}
-			}
+			return computerTone(ctx, emit)
 		}
 		s.encode = func(ctx context.Context, o vcodec.Options, frames <-chan *image.RGBA, emit func([]byte)) error {
 			o.Encoder = "libx264"
@@ -409,7 +413,7 @@ func TestComputerPlayoutLifetime(t *testing.T) {
 	p.setComputer(true)
 	first := p.computer.Load()
 	p.setComputer(true)
-	if first == nil || first != p.computer.Load() {
+	if first == nil || !first.computerSound || first != p.computer.Load() {
 		t.Fatal("metadata update interrupted playback")
 	}
 	p.setComputer(false)
@@ -468,5 +472,53 @@ func TestLiveScreenAndSpeech(t *testing.T) {
 	t.Logf("screen %v: %d new decoded frames over %v; matching 20 ms voice frames A=%d, B=%d (target %d each)", last.Rect.Size(), n, duration, heardA, heardB, duration/frameTime)
 	if n < 30 || min(heardA, heardB) < int64(duration/frameTime)*9/10 {
 		t.Fatal("interrupted media")
+	}
+}
+
+func TestCaptureCadence(t *testing.T) {
+	var clock captureClock
+	start := time.Unix(100, 0)
+	for i := range 120 {
+		now := start.Add(time.Duration(i)*(time.Second/60) + time.Duration(i%2)*3*time.Millisecond)
+		if !clock.accept(now, 60) {
+			t.Fatalf("dropped frame %d after 3 ms jitter", i)
+		}
+	}
+	start = start.Add(4 * time.Second)
+	for i := range 60 {
+		if got := clock.accept(start.Add(time.Duration(i)*(time.Second/60)), 30); got != (i%2 == 0) {
+			t.Fatalf("frame %d after rate change, accepted=%t", i, got)
+		}
+	}
+}
+
+func TestVideoBacklogBudget(t *testing.T) {
+	var q videoQueue
+	q.start(t.Context(), func(message) error { return nil }, func() { t.Error("unexpected close") })
+	now := time.Now()
+	if n := q.backlog(now); n != 8 || cap(q.pending)-n < 4*(MaxMembers-1) {
+		t.Fatal("insufficient space for concurrent camera and screen markers")
+	}
+	q.protect(now)
+	if q.backlog(now) != 3 || q.backlog(now.Add(2*time.Second)) != 8 {
+		t.Fatal("incorrect voice protection interval")
+	}
+	q.pace.SetLimit(30)
+	if q.backlog(now) != 1 {
+		t.Fatal("low bandwidth video queue stalled voice")
+	}
+
+	var b bundler
+	var sent int
+	for i := range 3 {
+		b.add(make([]byte, videoMTU+42), i == 2, nil, func(packet []byte) {
+			sent++
+			if len(packet) > relay.MaxPacket {
+				t.Fatal("bundle too large")
+			}
+		})
+	}
+	if sent != 1 {
+		t.Fatal("three SRTP packets should fit one bundle")
 	}
 }

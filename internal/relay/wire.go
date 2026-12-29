@@ -207,10 +207,16 @@ func (c *Conn) Receive(timeout time.Duration) (Message, error) {
 	return decodeMessage(b, c.v2)
 }
 
-// Closing the stream is authoritative. Datagram congestion may shed old
-// audio but must not block reliable membership or negotiation messages.
+// Closing the stream is authoritative. QUIC already buffers the stream
+// and datagrams independently. Keep their shared FIFO short, with one
+// producer per path, so a video burst cannot fill every slot and cause
+// the next speech datagram to be dropped. TCP has only one ordered path.
 func (c *Conn) Events(ctx context.Context) <-chan Message {
-	out := make(chan Message, 64)
+	depth := 64
+	if c.udp != nil {
+		depth = 4
+	}
+	out := make(chan Message, depth)
 	go func() {
 		child, cancel := context.WithCancel(ctx)
 		defer close(out)
@@ -235,7 +241,8 @@ func (c *Conn) Events(ctx context.Context) <-chan Message {
 				}
 				select {
 				case out <- m:
-				default:
+				case <-child.Done():
+					return
 				}
 			}
 		}()

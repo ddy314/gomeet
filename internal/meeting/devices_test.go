@@ -129,3 +129,35 @@ func TestLevelChangeWithoutRestart(t *testing.T) {
 	b.stop(t)
 	a.stop(t)
 }
+
+// Two independent receive buses feed the same device. Muted tracks must
+// continue draining, and neither playback control may affect microphone PCM.
+func TestReceiveMix(t *testing.T) {
+	s := New()
+	speech, sound := audiocapture.NewRingBuffer(128), audiocapture.NewRingBuffer(128)
+	s.mixer.feeds = map[*speaker]*audiocapture.RingBuffer{{}: speech, {computerSound: true}: sound}
+	var out [12]byte
+	for _, test := range []struct {
+		v, c, master int
+		want         [3]float32
+	}{
+		{100, 100, 100, [3]float32{.125, .25, .375}},
+		{0, 200, 100, [3]float32{0, .5, .5}},
+		{50, 150, 100, [3]float32{.0625, .375, .4375}},
+		{200, 0, 50, [3]float32{.125, 0, .125}},
+		{100, 100, 0, [3]float32{}},
+	} {
+		s.SetLevels(Levels{Output: AtPercent(test.master), Voices: AtPercent(test.v), Shared: AtPercent(test.c)})
+		speech.Write([]float32{.125, 0, .125})
+		sound.Write([]float32{0, .25, .25})
+		s.mixer.render(nil, out[:], nil, 3)
+		for j, want := range test.want {
+			if got := math.Float32frombits(binary.LittleEndian.Uint32(out[4*j:])); got != want {
+				t.Fatalf("%+v at %d: %g", test, j, got)
+			}
+		}
+		if speech.Available() != 0 || sound.Available() != 0 || s.input.factor() != 1 {
+			t.Fatal("muted samples retained or microphone level changed")
+		}
+	}
+}

@@ -64,13 +64,18 @@ func (p *Picture) decode() {
 }
 
 func keyUnit(unit []byte) bool {
+	// Pion strips AUDs. Require the remaining repeated headers before
+	// accepting a recovery frame, including after a lost STAP-A packet.
+	const key = 1<<7 | 1<<8 | 1<<5
+	var seen uint32
 	for {
 		i := bytes.Index(unit, []byte{0, 0, 1})
 		if i < 0 || i+3 >= len(unit) {
 			return false
 		}
 		unit = unit[i+3:]
-		if unit[0]&31 == 5 {
+		seen |= 1 << (unit[0] & 31)
+		if seen&key == key {
 			return true
 		}
 	}
@@ -96,12 +101,56 @@ func (p *Picture) push(unit []byte) {
 // Video rides the ordered part of the relay. Reassemble through the marker,
 // rejecting damaged or oversized access units until the next IDR.
 type accessUnit struct {
-	depacketizer codecs.H264Packet
-	data         []byte
-	stamp        uint32
-	seq          uint16
-	received     int
-	broken       bool
+	fragment byte // nonzero while assembling an RFC 6184 FU-A
+	data     []byte
+	stamp    uint32
+	seq      uint16
+	received int
+	broken   bool
+}
+
+// Write FU-A fragments directly into the owned Annex B unit. In
+// particular a middle or final fragment cannot start a new IDR after a
+// lost RTP packet. Leave single NAL and STAP-A parsing to Pion.
+func (a *accessUnit) appendPayload(payload []byte) bool {
+	if len(payload) == 0 {
+		return false
+	}
+	if payload[0]&31 != 28 {
+		if a.fragment != 0 {
+			return false
+		}
+		var depacketizer codecs.H264Packet
+		part, err := depacketizer.Unmarshal(payload)
+		if err != nil || len(part) == 0 {
+			return false
+		}
+		a.data = append(a.data, part...)
+		return true
+	}
+	if len(payload) < 2 {
+		return false
+	}
+	start, end := payload[1]&0x80 != 0, payload[1]&0x40 != 0
+	kind := payload[1] & 31
+	header := payload[0]&0xe0 | kind
+	if kind == 0 || kind >= 24 || start && end {
+		return false
+	}
+	if start {
+		if a.fragment != 0 {
+			return false
+		}
+		a.fragment = header
+		a.data = append(a.data, 0, 0, 0, 1, header)
+	} else if a.fragment != header {
+		return false
+	}
+	a.data = append(a.data, payload[2:]...)
+	if end {
+		a.fragment = 0
+	}
+	return true
 }
 
 func (a *accessUnit) add(packet *rtp.Packet) ([]byte, bool) {
@@ -116,18 +165,13 @@ func (a *accessUnit) add(packet *rtp.Packet) ([]byte, bool) {
 	if a.received > 4<<20 {
 		a.broken = true
 	}
-	if !a.broken {
-		part, err := a.depacketizer.Unmarshal(packet.Payload)
-		if err != nil {
-			a.broken = true
-		} else {
-			a.data = append(a.data, part...)
-		}
+	if !a.broken && !a.appendPayload(packet.Payload) {
+		a.broken = true
 	}
 	if !packet.Marker {
 		return nil, a.broken
 	}
-	data, bad := a.data, a.broken
+	data, bad := a.data, a.broken || a.fragment != 0
 	*a = accessUnit{}
 	if bad {
 		return nil, true
@@ -139,23 +183,31 @@ func readVideo(t *webrtc.TrackRemote, dest *atomic.Pointer[Picture]) {
 	var a accessUnit
 	var previous *Picture
 	var next uint16
+	// Reuse a read buffer. add copies every retained payload before the
+	// next Read. The underlying Pion SRTP packet is at most 1492 bytes.
+	var buf [1500]byte
 	for {
-		packet, _, err := t.ReadRTP()
+		n, _, err := t.Read(buf[:])
 		if err != nil {
 			return
+		}
+		var packet rtp.Packet
+		if packet.Unmarshal(buf[:n]) != nil {
+			previous = nil
+			continue
 		}
 		pic := dest.Load()
 		if pic == nil {
 			previous = nil
 			continue
 		}
-		if pic != previous || packet.SequenceNumber != next {
+		if pic != previous || packet.SequenceNumber != next || a.received != 0 && a.stamp != packet.Timestamp {
 			a = accessUnit{}
 			pic.needKey = true
 		}
 		previous = pic
 		next = packet.SequenceNumber + 1
-		data, bad := a.add(packet)
+		data, bad := a.add(&packet)
 		if bad {
 			pic.needKey = true
 		}

@@ -234,6 +234,7 @@ func (p *peer) setComputer(active bool) {
 	ctx, cancel := context.WithCancel(p.ctx)
 	p.stopComputer = cancel
 	s := newSpeaker(ctx, &meter{}, p.ordered)
+	s.computerSound = true
 	p.computer.Store(s)
 	go p.play(ctx, s)
 }

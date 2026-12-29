@@ -1,7 +1,6 @@
 package meeting
 
 import (
-	"bytes"
 	"context"
 	"encoding/binary"
 	"sync"
@@ -20,7 +19,7 @@ import (
 const (
 	reliableMinimum = relay.OrderedMinimum
 	videoPT         = 102
-	videoMTU        = 1240
+	videoMTU        = 1320 // fit three SRTP packets with 42 bytes of headroom each
 	bundleHeader    = "\xf9GV1"
 )
 
@@ -58,21 +57,6 @@ func (b *bundler) flush(send func([]byte)) {
 	}
 	send(b.buf)
 	b.buf = nil
-}
-
-// Skip only byte-identical repeats. SRTP still authenticates each new packet.
-func (l *roomLink) writeIncoming(packet []byte) {
-	// Keep one complete repair burst plus control packets in reserve.
-	if len(packet) >= 12 && packet[0]>>6 == 2 && packet[1]&127 == videoPT && l.incoming.Count() >= 128 {
-		return
-	}
-	audio := audioRTP(packet)
-	if audio && bytes.Equal(l.lastAudio, packet) {
-		return
-	}
-	if _, err := l.incoming.Write(packet, nil); err == nil && audio {
-		l.lastAudio = append(l.lastAudio[:0], packet...)
-	}
 }
 
 func (l *roomLink) deliver(packet []byte) {
@@ -126,8 +110,10 @@ func (q *videoQueue) protect(now time.Time) {
 }
 
 func (q *videoQueue) start(ctx context.Context, send func(message) error, fail func()) {
-	q.pending = make(chan videoMessage, 36)
-	q.space = make(chan struct{}, 1)
+	// Two concurrent publishers can each flush twice per peer on the
+	// final RTP packet (the previous full bundle, then its marker).
+	q.pending = make(chan videoMessage, 8+4*(MaxMembers-1))
+	q.space = make(chan struct{}, 2)
 	q.pace = rate.NewLimiter(260, 18)
 	reduced := rate.NewLimiter(95, 5)
 	go func() {
@@ -161,10 +147,19 @@ func (q *videoQueue) start(ctx context.Context, send func(message) error, fail f
 	}()
 }
 
-// Reserve room for one packet from each of the two video publishers
-// across all peers. Wait *before* entering Pion, never in its SRTP writer.
+// Allow about one 30 fps interval of queued bundles before applying
+// backpressure to capture. The reserved burst space keeps both tracks
+// out of blocking waits inside Pion, where they could stall speech.
+func (q *videoQueue) backlog(now time.Time) int {
+	limit := int(q.pace.Limit())
+	if now.UnixMilli() < q.protectedUntil.Load() {
+		limit = min(limit, 95)
+	}
+	return min(8, limit/30)
+}
+
 func (q *videoQueue) wait(ctx context.Context) bool {
-	for len(q.pending) > cap(q.pending)-2*(MaxMembers-1) {
+	for len(q.pending) > 1 && len(q.pending) > q.backlog(time.Now()) {
 		select {
 		case <-ctx.Done():
 			return false

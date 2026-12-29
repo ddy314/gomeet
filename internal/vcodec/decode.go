@@ -144,7 +144,7 @@ func decodeStream(ctx context.Context, input <-chan []byte, modes []string, read
 				}
 			}
 		}
-		err := run(attempt, path, decoderArgs(mode), feed, func(r io.Reader) error { return read(mode, r, func() { ready.Store(true) }) })
+		err := runVideo(attempt, path, decoderArgs(mode), feed, func(r io.Reader) error { return read(mode, r, func() { ready.Store(true) }) }, true)
 		cancel()
 		if startup != nil {
 			startup.Stop()

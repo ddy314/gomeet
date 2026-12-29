@@ -212,12 +212,13 @@ func (s *captureStream) Close() error {
 // All remote voices share one output. Decoders keep consuming packets while
 // audio is off, so turning it back on never replays the missed conversation.
 type mixer struct {
-	output     gain
-	wake       chan struct{}
-	blocked    bool
-	lastRender atomic.Int64
-	mu         sync.Mutex
-	feeds      map[*speaker]*audiocapture.RingBuffer
+	voices, shared gain
+	output         gain
+	wake           chan struct{}
+	blocked        bool
+	lastRender     atomic.Int64
+	mu             sync.Mutex
+	feeds          map[*speaker]*audiocapture.RingBuffer
 
 	// Owned by the room loop. A pending open or close must not block
 	// the room, and only one device worker may run at a time.
@@ -278,8 +279,10 @@ func (m *mixer) render(_ *ma.Device, out, _ []byte, _ uint32) {
 		default:
 		}
 	}
-	var buf, mix [frameSize]float32
+	var buf, speech, sound [frameSize]float32
 	volume := m.output.factor()
+	voices, shared := m.voices.factor(), m.shared.factor()
+	boostVoice, boostSound := voices*volume > 1, shared*volume > 1
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.blocked {
@@ -288,15 +291,25 @@ func (m *mixer) render(_ *ma.Device, out, _ []byte, _ uint32) {
 	}
 	for len(out) >= 4 {
 		n := min(len(out)/4, frameSize)
-		clear(mix[:n])
-		for _, stream := range m.feeds {
+		clear(speech[:n])
+		clear(sound[:n])
+		for source, stream := range m.feeds {
+			mix := speech[:n]
+			if source.computerSound {
+				mix = sound[:n]
+			}
+			// Consume even at zero gain so unmuting never replays old sound.
 			read := stream.Read(buf[:n])
 			for i, v := range buf[:read] {
 				mix[i] += v
 			}
 		}
-		for _, v := range mix[:n] {
-			binary.LittleEndian.PutUint32(out, math.Float32bits(scale(v, volume)))
+		for i, v := range speech[:n] {
+			// Limit only after the two signals have summed. A silent
+			// boosted channel must not compress the other channel.
+			mixed := (v*voices + sound[i]*shared) * volume
+			boosted := volume > 1 || boostVoice && v != 0 || boostSound && sound[i] != 0
+			binary.LittleEndian.PutUint32(out, math.Float32bits(limitSample(mixed, boosted)))
 			out = out[4:]
 		}
 	}

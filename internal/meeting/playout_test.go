@@ -310,7 +310,7 @@ func TestDatagramRepairBurst(t *testing.T) {
 		}
 		// Keep all real speech even beyond the five-second settling time.
 		lag := time.Since(start) - (speaking-1)*frameTime
-		if lag != 520*time.Millisecond || peak > datagramFrames {
+		if lag != resume.Sub(start)-frameTime+minPlayoutDelay || peak > datagramFrames {
 			t.Fatalf("unexpected speech lag %v, peak %d frames", lag, peak)
 		}
 		trimmed := 0
@@ -324,7 +324,7 @@ func TestDatagramRepairBurst(t *testing.T) {
 			}
 		}
 		endLag := time.Since(start) - (count-1)*frameTime
-		if endLag < minPlayoutDelay || endLag > maxPlayoutDelay || trimmed > 48 {
+		if endLag < minPlayoutDelay || endLag > 2*frameTime || trimmed > 48 {
 			t.Fatalf("unexpected lag %v after %d quiet trims", endLag, trimmed)
 		}
 		t.Logf("500ms blackout: peak queued=%d frames, speech lag=%v, lag after 2s silence=%v (%d half-frame trims)", peak, lag, endLag, trimmed)
