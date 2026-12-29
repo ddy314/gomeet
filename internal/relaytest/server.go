@@ -3,7 +3,8 @@ package relaytest
 
 import (
 	"errors"
-	"syscall"
+	"net"
+	"strings"
 	"testing"
 
 	"github.com/ddy314/gomeet/internal/relay"
@@ -19,7 +20,10 @@ func Start(t *testing.T) relay.Endpoint {
 	var s *relay.Server
 	for range 8 {
 		s, err = relay.Listen("127.0.0.1:0", identity.TLS(), identity.Access)
-		if !errors.Is(err, syscall.EADDRINUSE) {
+		// Windows reports WSAEADDRINUSE instead of EADDRINUSE. Retry
+		// the paired UDP listen on a fresh port on either platform.
+		var op *net.OpError
+		if !errors.As(err, &op) || op.Op != "listen" || !strings.HasPrefix(op.Net, "udp") {
 			break
 		}
 	}
