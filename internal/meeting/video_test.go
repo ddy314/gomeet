@@ -511,7 +511,7 @@ func TestVideoBacklogBudget(t *testing.T) {
 	var b bundler
 	var sent int
 	for i := range 3 {
-		b.add(make([]byte, videoMTU+42), i == 2, nil, func(packet []byte) {
+		b.add(make([]byte, videoMTU+42), i == 2, false, nil, func(packet []byte) {
 			sent++
 			if len(packet) > relay.MaxPacket {
 				t.Fatal("bundle too large")

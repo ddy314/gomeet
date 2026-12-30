@@ -142,11 +142,12 @@ func (r *room) prepareVideo() error {
 		}
 		t.packetizer = rtp.NewPacketizer(videoMTU, videoPT, 0, &codecs.H264Payloader{}, rtp.NewRandomSequencer(), 90000)
 	}
-	r.vq.start(r.ctx, r.send, r.conn.Close)
+	r.vq.start(r.ctx, func(m message) error { return r.session.writeMedia(r.conn, m) }, r.conn.Close)
 	return nil
 }
 
 type videoTrack struct {
+	fast       atomic.Bool
 	track      *webrtc.TrackLocalStaticRTP
 	packetizer rtp.Packetizer
 	mu         sync.Mutex
@@ -158,6 +159,7 @@ func (t *videoTrack) send(ctx context.Context, q *videoQueue, unit []byte) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.done.Store(ctx.Done())
+	t.fast.Store(len(unit) <= 3*shardBytes-128 && !keyUnit(unit))
 	now := time.Now()
 	duration := min(time.Second, max(time.Millisecond, now.Sub(t.last)))
 	t.last = now
@@ -223,8 +225,8 @@ func options(kind int, q Quality, peers int, both bool) vcodec.Options {
 	return o
 }
 
-func (v *publisher) resize(peers int, both bool) {
-	next := options(v.kind, v.quality, peers, both)
+func (v *publisher) resize(peers int, both bool, level int) {
+	next := adapt(options(v.kind, v.quality, peers, both), level)
 	if next == v.opts {
 		return
 	}

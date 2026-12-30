@@ -15,3 +15,14 @@ func matVec(w, x0, x1, y0, y1 []float32) {
 
 //go:noescape
 func matVecAVX2(w, x0, x1, y0, y1 *float32, cols, rows int)
+
+func recurrence(a, decay, c, state *[1024]float32, film *[2048]float32) {
+	if cpu.X86.HasAVX2 {
+		recurrenceAVX2(a, decay, c, state, film)
+		return
+	}
+	recurrenceGo(a, decay, c, state, film)
+}
+
+//go:noescape
+func recurrenceAVX2(a, decay, c, state *[1024]float32, film *[2048]float32)

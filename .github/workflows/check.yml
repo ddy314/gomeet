@@ -27,6 +27,15 @@ jobs:
       - name: Build Windows client
         if: runner.os == 'Windows'
         run: .\scripts\build.cmd
+      - name: Build optional Media Foundation texture decoder
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSROOT=%%i"
+          call "%VSROOT%\Common7\Tools\VsDevCmd.bat" -arch=amd64
+          call scripts\build-texture.cmd
+          if errorlevel 1 exit /b 1
+          del dist\texture.obj
       - name: Build Linux client
         if: runner.os == 'Linux'
         run: go build -trimpath -ldflags "-s -w" -o dist/gomeet .
@@ -51,5 +60,6 @@ jobs:
       - name: Test video with synthetic frames
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y ffmpeg
+          sudo apt-get install -y ffmpeg libmpv-dev
+          ./scripts/build-present.sh
           go test -count=1 -timeout 120s ./internal/vcodec ./internal/meeting

@@ -260,7 +260,7 @@ func readUnits(r io.Reader, emit func([]byte)) error {
 	in := bufio.NewReaderSize(r, 64<<10)
 	head, _ := in.Peek(4)
 	if string(head) == "RIFF" {
-		return readAVI(in, "H264", func(_, _ int, unit []byte) { emit(unit) })
+		return readAVI(in, "H264", nil, func(_, _ int, unit []byte) { emit(unit) })
 	}
 	if string(head) == "--Go" {
 		return readMultipart(in, emit)

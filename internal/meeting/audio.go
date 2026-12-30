@@ -246,6 +246,10 @@ type speaker struct {
 
 	// All playout state belongs to the decoder goroutine.
 	timer         *time.Timer
+	estimate      *atomic.Int32
+	newest        uint16
+	newestAt      time.Time
+	correction    int
 	delay, target time.Duration
 	missedAt      time.Time
 	missedSeq     uint16
@@ -334,6 +338,17 @@ func (s *speaker) initialDelay() time.Duration {
 	return minPlayoutDelay
 }
 
+// The estimate measures original datagrams before redundancy, so
+// successful repairs do not falsely indicate an uncongested network.
+func (s *speaker) desiredDelay() time.Duration {
+	if s.estimate != nil && !s.ordered && !s.computerSound {
+		if d := s.estimate.Load(); d > 0 {
+			return min(maxPlayoutDelay, time.Duration(d)*time.Millisecond)
+		}
+	}
+	return s.initialDelay()
+}
+
 func (s *speaker) queue(p *rtp.Packet) {
 	now := time.Now()
 	window := cap(s.packets)
@@ -350,9 +365,9 @@ func (s *speaker) queue(p *rtp.Packet) {
 		// before later speech plays, keep it and charge the extra time to
 		// the jitter buffer. Never replay an already decoded sequence.
 		extra := -time.Duration(delta) * frameTime
-		if s.lost > 0 && !s.missedAt.IsZero() && fromPlayed == 1 && s.delay+extra <= maxPlayoutDelay {
+		if s.lost > 0 && !s.missedAt.IsZero() && fromPlayed == 1 && (s.delay+extra <= maxPlayoutDelay || s.estimate != nil && extra <= 2*frameTime) {
 			s.next = p.SequenceNumber
-			s.delay += extra
+			s.delay = min(maxPlayoutDelay, s.delay+extra)
 			s.target = max(s.target, s.delay)
 			s.trimAfter = now.Add(3 * time.Second)
 			s.missedAt = time.Time{}
@@ -387,7 +402,7 @@ func (s *speaker) queue(p *rtp.Packet) {
 		}
 		clear(s.buffer)
 		s.next = p.SequenceNumber
-		s.delay = s.initialDelay()
+		s.delay = s.desiredDelay()
 		s.target = s.delay
 		s.missedAt = time.Time{}
 		s.deadline = now.Add(s.delay)
@@ -418,6 +433,9 @@ func (s *speaker) queue(p *rtp.Packet) {
 	}
 	if now.Sub(s.lastArrival) >= 4*frameTime && (s.ordered || reset && !s.lastArrival.IsZero()) {
 		s.trimAfter = now.Add(5 * time.Second)
+	}
+	if s.estimate != nil && (reset || int16(p.SequenceNumber-s.newest) > 0) {
+		s.newest, s.newestAt = p.SequenceNumber, now
 	}
 	s.lastArrival = now
 	s.buffer[p.SequenceNumber] = p
@@ -484,6 +502,7 @@ func (s *speaker) Read(dst []float32) (int, error) {
 
 func (s *speaker) playFrame(dst []float32) int {
 	s.priming = false
+	s.correction = 0
 	if s.buffer[s.next] == nil && s.lost >= 2 && len(s.buffer) > 0 {
 		// Two concealed frames are enough. Skip the remaining empty
 		// sequence range, including across wrap, and play available audio.
@@ -496,7 +515,8 @@ func (s *speaker) playFrame(dst []float32) int {
 	}
 	p := s.buffer[s.next]
 	now := time.Now()
-	if p == nil && s.lost < 2 && !s.ordered && s.delay+frameTime <= s.target && now.Before(s.trimAfter) {
+	desired := s.desiredDelay()
+	if p == nil && s.lost < 2 && !s.ordered && (s.delay+frameTime <= desired || s.delay+frameTime <= s.target && now.Before(s.trimAfter)) {
 		// At a new gap, use a bounded interval of Opus loss concealment
 		// while keeping this sequence eligible. Never stall a ready frame.
 		s.delay += frameTime
@@ -522,6 +542,16 @@ func (s *speaker) playFrame(dst []float32) int {
 				s.lastDecoded.Store(now.UnixMilli())
 			}
 			s.meter.observe(dst)
+			if s.estimate != nil && !s.newestAt.IsZero() && !(len(s.buffer) > 5 && quiet(dst)) {
+				if len(s.buffer) >= 4 && s.buffer[s.next] != nil && now.Sub(s.newestAt)+time.Duration(int16(s.newest-s.playedSeq))*frameTime > desired+45*time.Millisecond {
+					if skip := compactVoice(dst); skip > 0 {
+						s.deadline = s.deadline.Add(-time.Duration(skip) * time.Second / sampleRate)
+						return n - skip
+					}
+				}
+				s.followClock(now, desired)
+				return n
+			}
 			// After a repair burst, trim only quiet frames with consecutive
 			// packets already waiting. Shorten PCM and schedule together.
 			// A regular computer-audio bundle can contain five frames.
@@ -544,7 +574,7 @@ func (s *speaker) playFrame(dst []float32) int {
 				excess = s.buffer[s.next] != nil
 			}
 			if excess && !now.Before(s.trimAfter) && quiet(dst) {
-				if !s.ordered && s.delay > s.initialDelay() {
+				if !s.ordered && s.delay > desired {
 					s.delay -= frameTime / 2
 					s.target = s.delay
 				}
@@ -590,4 +620,62 @@ func quiet(pcm []float32) bool {
 		}
 	}
 	return true
+}
+
+// Estimate available audio from the newest packet, even between arrivals.
+// Correct small capture/playback clock mismatches continuously rather than
+// dropping a syllable or repeatedly draining the entire jitter buffer.
+const maxCorrection = 36 // 0.75 ms per 20 ms frame
+func (s *speaker) followClock(now time.Time, desired time.Duration) {
+	lead := now.Sub(s.newestAt) + time.Duration(int16(s.newest-s.playedSeq))*frameTime
+	s.delay = max(0, min(maxPlayoutDelay, lead))
+	s.target = desired
+	diff := desired - lead
+	s.correction = max(-maxCorrection, min(maxCorrection, int(diff*sampleRate/(8*time.Second))))
+	s.deadline = s.deadline.Add(time.Duration(s.correction) * time.Second / sampleRate)
+}
+
+// Fit the decoded PCM to the same interval scheduled by followClock.
+// Preserve both endpoints so the next frame begins without a jump.
+func fitPCM(src []float32, correction int, scratch *[frameSize + maxCorrection]float32) []float32 {
+	if correction == 0 || len(src) != frameSize {
+		return src
+	}
+	dst := scratch[:frameSize+correction]
+	scale := float64(frameSize-1) / float64(len(dst)-1)
+	for i := range len(dst) - 1 {
+		x := float64(i) * scale
+		j := int(x)
+		dst[i] = src[j] + float32(x-float64(j))*(src[j+1]-src[j])
+	}
+	dst[len(dst)-1] = src[frameSize-1]
+	return dst
+}
+
+// Drain a repaired backlog without changing the pitch of voiced speech.
+// Find matching waveforms 2–7 ms apart and crossfade across the overlap.
+// No lookahead. Leave transients and weak matches to the clock controller.
+func compactVoice(pcm []float32) int {
+	const start, overlap = 192, 192
+	best, shift := float32(.22), 0
+	for lag := 96; lag <= 336; lag++ {
+		var err, energy float32
+		for i := start; i < start+overlap; i += 2 {
+			x, y := pcm[i], pcm[i+lag]
+			err += (x - y) * (x - y)
+			energy += x*x + y*y
+		}
+		if energy > 1e-6 && err < best*energy {
+			best, shift = err/energy, lag
+		}
+	}
+	if shift == 0 {
+		return 0
+	}
+	for i := range overlap {
+		w := float32(i) / float32(overlap-1)
+		pcm[start+i] += w * (pcm[start+i+shift] - pcm[start+i])
+	}
+	copy(pcm[start+overlap:], pcm[start+overlap+shift:])
+	return shift
 }

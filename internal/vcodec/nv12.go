@@ -1,6 +1,7 @@
 package vcodec
 
 import (
+	"bytes"
 	"context"
 	"image"
 	"io"
@@ -8,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 // NV12 is an immutable, tightly packed video frame. The renderer consumes
@@ -18,6 +20,43 @@ type NV12 struct {
 	Decoder       string
 	once          sync.Once
 	planar        *image.YCbCr
+	refs          atomic.Int32
+	pixels        []byte
+	free          chan []byte
+}
+
+// Retain acquires the planes only if the decoder has not reclaimed them.
+// The small descriptor is never pooled, so a stale pointer cannot acquire
+// a newer frame by accident. Unpooled, externally supplied images are inert.
+func (f *NV12) Retain() bool {
+	if f.free == nil {
+		return true
+	}
+	for {
+		n := f.refs.Load()
+		if n < 1 {
+			return false
+		}
+		if f.refs.CompareAndSwap(n, n+1) {
+			return true
+		}
+	}
+}
+
+// Release returns only the last reader's surface to this decoder. A slow
+// renderer never blocks decoding and old resolutions have independent pools.
+func (f *NV12) Release() {
+	if f == nil || f.free == nil {
+		return
+	}
+	if n := f.refs.Add(-1); n == 0 {
+		select {
+		case f.free <- f.pixels:
+		default:
+		}
+	} else if n < 0 {
+		panic("vcodec: double release")
+	}
 }
 
 func (f *NV12) YCbCr() *image.YCbCr {
@@ -26,7 +65,7 @@ func (f *NV12) YCbCr() *image.YCbCr {
 		for i := range cb {
 			cb[i], cr[i] = f.UV[2*i], f.UV[2*i+1]
 		}
-		f.planar = &image.YCbCr{Y: f.Y, Cb: cb, Cr: cr, YStride: f.Width, CStride: f.Width / 2,
+		f.planar = &image.YCbCr{Y: bytes.Clone(f.Y), Cb: cb, Cr: cr, YStride: f.Width, CStride: f.Width / 2,
 			SubsampleRatio: image.YCbCrSubsampleRatio420, Rect: image.Rect(0, 0, f.Width, f.Height)}
 	})
 	return f.planar
@@ -53,7 +92,8 @@ func decoderOrder() []string {
 	return append(order, "software")
 }
 
-// DecodeVideo keeps the native 4:2:0 layout all the way to the UI. Fall
+// DecodeVideo transfers one reference per NV12 frame to emit. Release it
+// when its planes are no longer displayed. DecodeVideo keeps the native 4:2:0 layout all the way to the UI. Fall
 // back to the older image encoders for stripped-down FFmpeg builds.
 func DecodeVideo(ctx context.Context, input <-chan []byte, emit func(*NV12), planar func(*image.YCbCr), rgba func(*image.RGBA)) error {
 	return decodeStream(ctx, input, append(decoderOrder(), "pgmyuv", "pam"), func(mode string, r io.Reader, ready func()) error {
@@ -71,8 +111,11 @@ func DecodeVideo(ctx context.Context, input <-chan []byte, emit func(*NV12), pla
 // Raw NV12 has no geometry. FFmpeg's single-stream non-seekable AVI
 // supplies it once per SPS and prefixes each frame with its byte count.
 func readNV12(r io.Reader, decoder string, emit func(*NV12)) error {
-	return readAVI(r, "NV12", func(width, height int, pix []byte) {
+	free := make(chan []byte, 3)
+	return readAVI(r, "NV12", free, func(width, height int, pix []byte) {
 		end := width * height
-		emit(&NV12{Width: width, Height: height, Y: pix[:end:end], UV: pix[end:], Decoder: decoder})
+		f := &NV12{Width: width, Height: height, Y: pix[:end:end], UV: pix[end:], Decoder: decoder, pixels: pix, free: free}
+		f.refs.Store(1)
+		emit(f)
 	})
 }

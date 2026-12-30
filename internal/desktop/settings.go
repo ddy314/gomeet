@@ -14,7 +14,7 @@ const (
 
 func (a *app) settingsButton() {
 	ui.Button("").Label("设置").Tooltip("设置").OnClick(func() { a.settings.Set(generalTab) }).
-		Style(iconButton).Children(func() { icon(gear, 22) })
+		Style(iconButton, feedback).Children(func() { icon(gear, 22) })
 }
 
 // The dialog owns a single draft. Navigation and device refresh preserve

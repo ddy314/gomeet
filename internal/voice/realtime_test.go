@@ -236,6 +236,7 @@ func screenLoopback(t *testing.T, work *atomic.Uint64) {
 	wg.Go(func() {
 		bad := errors.New("expected 1440p hardware decode")
 		stop(vcodec.DecodeVideo(ctx, units, func(f *vcodec.NV12) {
+			defer f.Release()
 			if f.Width != o.Width || f.Height != o.Height || f.Decoder == "software" {
 				stop(bad)
 				return

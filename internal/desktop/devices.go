@@ -115,9 +115,9 @@ func (a *app) deviceMenu(style s.Attr) {
 	open := ui.NewSignal(false)
 	anchor := ui.Button("").Label("选择音频设备").Tooltip("选择扬声器和麦克风").Style(style, s.Width(44), s.Padding(0, 4, 0, 0), s.NoShrink(true),
 		s.Radius(6, 24, 24, 6), s.When(open, s.Background(secondaryContainer), s.TextColor(onSecondaryContainer))).OnClick(func() { open.Set(!open.Peek()) })
-	anchor.Children(func() { icon(up, 17) })
+	anchor.Children(func() { ui.Icon(up).Style(s.Width(17), s.Height(17), stateMotion, s.When(open, s.Rotate(180))) })
 	ui.Popover(anchor, open, func(panel ui.Element) {
-		panel.Style(s.Width(564), s.Background(surface), s.Radius(20), s.Padding(10, 12, 8, 12), s.Gap(0), s.BorderWidth(0), s.TextColor(foreground))
+		panel.Style(reveal, s.Width(564), s.Background(surface), s.Radius(20), s.Padding(10, 12, 8, 12), s.Gap(0), s.BorderWidth(0), s.TextColor(foreground))
 		ui.ScrollView().Style(s.MaxHeight(func() s.Length {
 			height := ui.Current().Size().Get().Height
 			if a.inCall.Get() {

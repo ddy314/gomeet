@@ -39,16 +39,15 @@ func (a *app) videoControls(open *ui.Signal[bool]) {
 		}
 		return "共享屏幕"
 	}
-	style := s.Of(control, s.Width(128), s.Padding(0, 10))
-	ui.Button("").Label(camLabel).Style(style, s.When(cam, s.Background(mintContainer), s.TextColor(mint))).OnClick(func() {
+	style := callButton
+	ui.Button("").Label(camLabel).Tooltip(camLabel).Style(style, s.When(cam, activeButton)).OnClick(func() {
 		if a.session != nil {
 			a.session.Camera(!cam())
 		}
 	}).Children(func() {
-		ui.Show(cam, func() { icon(videoIcon, 19) }, func() { icon(videoOff, 19) })
-		ui.Text(camLabel)
+		ui.Show(cam, func() { icon(videoIcon, 23) }, func() { icon(videoOff, 23) })
 	})
-	ui.Button("").Label(shareLabel).Style(style, subtle, s.When(sharing, s.Background(dangerContainer), s.TextColor(danger))).OnClick(func() {
+	ui.Button("").Label(shareLabel).Tooltip(shareLabel).Style(style, s.Background(secondaryContainer), s.TextColor(highlight), s.When(sharing, s.Background(dangerContainer), s.TextColor(danger), s.Hover(s.Background(s.Hex("#814442"))))).OnClick(func() {
 		if sharing() {
 			if a.session != nil {
 				a.session.StopShare()
@@ -57,8 +56,7 @@ func (a *app) videoControls(open *ui.Signal[bool]) {
 		}
 		open.Set(true)
 	}).Children(func() {
-		ui.Show(sharing, func() { icon(stopIcon, 19) }, func() { icon(screenIcon, 19) })
-		ui.Text(shareLabel)
+		ui.Show(sharing, func() { icon(stopIcon, 23) }, func() { icon(screenIcon, 23) })
 	})
 }
 
@@ -84,7 +82,7 @@ func (a *app) sharePanel(open *ui.Signal[bool], panel ui.Element) {
 			sources.Set(&list)
 		})
 	}()
-	panel.Style(dialog, s.Width(520))
+	panel.Style(dialog, reveal, s.Width(520))
 	ui.Row().Style(s.Gap(12)).Children(func() {
 		ui.Icon(screenIcon).Style(s.Width(24), s.Height(24), s.TextColor(highlight))
 		ui.Text("共享屏幕").Style(s.FontWeight(s.Medium), s.FontSize(24))
@@ -204,13 +202,18 @@ func (a *app) members() []meeting.Participant {
 func (a *app) renderStage() {
 	ui.DynamicOn(func() int {
 		state := a.state.Get()
-		if len(state.Others) == 0 && state.Self.Camera == nil {
-			return 0
+		if state.Self.Camera != nil {
+			return len(state.Others) + 1
 		}
-		return len(state.Others) + 1
+		for _, other := range state.Others {
+			if other.Camera != nil {
+				return len(state.Others) + 1
+			}
+		}
+		return 0
 	}, func(n int) {
 		if n == 0 {
-			ui.Dynamic(func() { waiting(a.state.Get()) })
+			a.voiceStage()
 			return
 		}
 		cols := min(2, n)
@@ -265,15 +268,35 @@ func (a *app) withScreen(room func(*screenView)) {
 		}
 		full := ui.NewSignal(false)
 		screen := &screenView{video: newPlayer(pic), focus: ui.NewSignal(false)}
+		view := ui.Current()
+		var generation int
+		stop := func() {
+			generation++
+			pic.StopFullscreen()
+		}
+		ui.OnCleanup(stop)
 		screen.toggle = func() {
 			on := !full.Peek()
 			full.Set(on)
+			if on {
+				generation++
+				current := generation
+				pic.StartFullscreen(func() {
+					view.Post(func() {
+						if current == generation && full.Peek() {
+							screen.toggle()
+						}
+					})
+				})
+			} else {
+				stop()
+			}
 			if a.window != nil {
 				a.window.SetFullScreen(on)
 			}
 		}
 		if a.window != nil {
-			off := a.window.OnLeaveFullScreen(func() { full.Set(false) })
+			off := a.window.OnLeaveFullScreen(func() { stop(); full.Set(false) })
 			ui.OnCleanup(func() {
 				off()
 				if full.Peek() {
@@ -302,8 +325,8 @@ func (a *app) sharedStage(screen *screenView) {
 				ui.Show(func() bool { return a.sharedBy().ComputerSound }, func() {
 					ui.Text("电脑音频").Style(s.TextColor(mint), s.FontSize(13))
 				})
-				ui.Button("").Label("切换专注模式").Tooltip("显示或隐藏成员").Style(ghost, s.Width(32), s.Height(32), s.Padding(0), s.When(screen.focus, s.TextColor(mint), s.Background(raised))).OnClick(func() { screen.focus.Set(!screen.focus.Peek()) }).Children(func() { icon(sidebarIcon, 18) })
-				action("全屏", largeIcon, s.Of(ghost, s.Height(32), s.Padding(0, 9), s.Gap(6), s.FontSize(14)), screen.toggle).Tooltip("双击画面或按 F11 全屏")
+				ui.Button("").Label("切换专注模式").Tooltip("显示或隐藏成员").Style(ghost, feedback, s.Width(32), s.Height(32), s.Padding(0), s.When(screen.focus, s.TextColor(mint), s.Background(raised))).OnClick(func() { screen.focus.Set(!screen.focus.Peek()) }).Children(func() { icon(sidebarIcon, 18) })
+				action("全屏", largeIcon, s.Of(ghost, feedback, s.Height(32), s.Padding(0, 9), s.Gap(6), s.FontSize(14)), screen.toggle).Tooltip("双击画面或按 F11 全屏")
 			})
 			ui.Box().Style(s.Grow(1), s.MinHeight(0), s.MinWidth(0), s.Align(s.Center), s.Justify(s.Center)).OnPointer(func(e ui.PointerEvent) {
 				if e.Kind == ui.PointerPress && e.Button == 0 && e.Clicks == 2 {
@@ -344,12 +367,14 @@ func (a *app) cameraStrip() {
 }
 
 type player struct {
-	bitmap  *ui.Bitmap
-	waiting *ui.Signal[string]
+	texture  *ui.Signal[*ui.VideoPlayer]
+	geometry func() (int, int)
+	bitmap   *ui.Bitmap
+	waiting  *ui.Signal[string]
 }
 
 type videoSource interface {
-	NV12() *vcodec.NV12
+	AcquireNV12() *vcodec.NV12
 	YUV() *image.YCbCr
 	Frame() *image.RGBA
 	Failed() bool
@@ -357,11 +382,17 @@ type videoSource interface {
 
 func newPlayer(pic videoSource) *player {
 	p := &player{bitmap: ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 1, 1))), waiting: ui.NewSignal("正在连接视频…")}
+	p.geometry = p.bitmap.Size
+	if src, ok := pic.(*meeting.Picture); ok {
+		p.attachTexture(src)
+	}
 	var nv12 *vcodec.NV12
 	var yuv *image.YCbCr
 	var rgba *image.RGBA
 	update := func() bool {
-		if frame := pic.NV12(); frame != nil {
+		// MyGo borrows the planes until the next UpdateYUV call.
+		defer nv12.Release()
+		if frame := pic.AcquireNV12(); frame != nil {
 			if nv12 == frame {
 				return false
 			}
@@ -395,7 +426,7 @@ func newPlayer(pic videoSource) *player {
 	var loop *ui.FrameLoop
 	var wake func()
 	loop = ui.OnFrame(func(f ui.Frame) bool {
-		if pic.Failed() {
+		if pic.Failed() && (p.texture == nil || p.texture.Peek() == nil) {
 			p.waiting.Set("无法解码，请检查 FFmpeg")
 			return false
 		}
@@ -410,6 +441,8 @@ func newPlayer(pic videoSource) *player {
 		return true
 	})
 	ui.OnCleanup(func() {
+		nv12.Release()
+		nv12 = nil
 		if wake != nil {
 			wake()
 		}
@@ -418,10 +451,25 @@ func newPlayer(pic videoSource) *player {
 }
 
 func (p *player) show(fit ui.Fit) {
-	ui.Image(p.bitmap).Fit(fit).Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Width(s.Fill), s.Height(s.Fill))
-	ui.Show(func() bool { return p.waiting.Get() != "" }, func() {
-		ui.Text(p.waiting).Style(s.FontSize(13), s.TextColor(light), s.TextAlign(s.Center))
+	style := s.Of(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Width(s.Fill), s.Height(s.Fill))
+	fallback := func() {
+		ui.Image(p.bitmap).Fit(fit).Style(style)
+		ui.Show(func() bool { return p.waiting.Get() != "" }, func() {
+			ui.Text(p.waiting).Style(s.FontSize(13), s.TextColor(light), s.TextAlign(s.Center))
+		})
+	}
+	if p.texture == nil {
+		fallback()
+		return
+	}
+	ui.DynamicOn(p.texture.Get, func(v *ui.VideoPlayer) {
+		if v == nil {
+			fallback()
+			return
+		}
+		ui.Video(v).Fit(fit).Style(style)
 	})
+
 }
 
 // Keep the fullscreen surface free of overlays, even when the pointer moves.
@@ -433,7 +481,7 @@ func (screen *screenView) fullscreen() {
 
 	// Limit panning to the actual picture, excluding the letterbox bars.
 	pan := func(bounds ui.Rect, dx, dy float32) {
-		w, h := screen.video.bitmap.Size()
+		w, h := screen.video.geometry()
 		scale := min(bounds.W/float32(w), bounds.H/float32(h)) * zoom.Peek()
 		maxX := max(0, (float32(w)*scale-bounds.W)/2)
 		maxY := max(0, (float32(h)*scale-bounds.H)/2)

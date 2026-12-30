@@ -27,7 +27,7 @@ var encoderMux = sync.OnceValue(func() string {
 
 // Only accept the single video stream written to a non-seekable pipe
 // by FFmpeg. Bound the header, geometry and payload independently.
-func readAVI(r io.Reader, format string, emit func(int, int, []byte)) error {
+func readAVI(r io.Reader, format string, free chan []byte, emit func(int, int, []byte)) error {
 	in := bufio.NewReaderSize(r, 64<<10)
 	var h [12]byte
 	if _, err := io.ReadFull(in, h[:]); err != nil {
@@ -102,7 +102,14 @@ func readAVI(r io.Reader, format string, emit func(int, int, []byte)) error {
 		if n > maxUnit || (format == "NV12" && n != uint32(end+end/2)) {
 			return errors.New("invalid AVI frame size")
 		}
-		pix := make([]byte, int(n))
+		var pix []byte
+		select {
+		case pix = <-free:
+		default:
+		}
+		if len(pix) != int(n) {
+			pix = make([]byte, int(n))
+		}
 		if _, err := io.ReadFull(in, pix); err != nil {
 			return err
 		}

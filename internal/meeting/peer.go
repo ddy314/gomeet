@@ -9,6 +9,7 @@ import (
 
 	"github.com/ddy314/gomeet/internal/relay"
 	"github.com/pion/ice/v4"
+	"github.com/pion/interceptor"
 	"github.com/pion/webrtc/v4"
 )
 
@@ -18,6 +19,7 @@ var voiceCodec = webrtc.RTPCodecCapability{
 }
 
 type signal struct {
+	Adaptive    bool                       `json:"adaptive3,omitempty"`
 	VoiceRepair bool                       `json:"voiceRepair,omitempty"`
 	VideoSync   bool                       `json:"videoSync,omitempty"`
 	Video       *videoStatus               `json:"video,omitempty"`
@@ -28,6 +30,7 @@ type signal struct {
 type peer struct {
 	Member
 	voice        voicePath
+	net          mediaPath
 	updates      videoUpdates
 	screenID     atomic.Uint32
 	ctx          context.Context
@@ -57,7 +60,14 @@ func newAPI(settings webrtc.SettingEngine) (*webrtc.API, error) {
 	if err := codecs.RegisterCodec(webrtc.RTPCodecParameters{RTPCodecCapability: videoCodec, PayloadType: videoPT}, webrtc.RTPCodecTypeVideo); err != nil {
 		return nil, err
 	}
-	return webrtc.NewAPI(webrtc.WithSettingEngine(settings), webrtc.WithMediaEngine(&codecs)), nil
+	// A cancelled encoder leaves intentional gaps. Pion video NACKs would
+	// reinsert those obsolete packets after the next IDR. Video repair is
+	// handled before depacketization, and speech has its own bounded retries.
+	var registry interceptor.Registry
+	if err := webrtc.ConfigureRTCPReports(&registry); err != nil {
+		return nil, err
+	}
+	return webrtc.NewAPI(webrtc.WithSettingEngine(settings), webrtc.WithMediaEngine(&codecs), webrtc.WithInterceptorRegistry(&registry)), nil
 }
 
 // A newcomer offers to each existing member. Existing members only answer,
@@ -126,6 +136,9 @@ func (r *room) add(m Member, offerer bool) error {
 		}
 		s := newSpeaker(ctx, &p.meter, p.ordered)
 		s.lastDecoded = &p.lastDecoded
+		if p.net.enabled.Load() {
+			s.estimate = &p.net.cushion
+		}
 		go s.receive(t)
 		r.session.play(ctx, s)
 	})
@@ -171,7 +184,7 @@ func (r *room) describe(p *peer, desc webrtc.SessionDescription) error {
 	if err := p.pc.SetLocalDescription(desc); err != nil {
 		return err
 	}
-	return r.send(toPeer(p.ID, signal{Description: &desc, Video: r.videoStatus(), VoiceRepair: true, VideoSync: true}))
+	return r.send(toPeer(p.ID, signal{Description: &desc, Video: r.videoStatus(), VoiceRepair: true, VideoSync: true, Adaptive: true}))
 }
 
 func (r *room) negotiate(p *peer, data json.RawMessage) error {
@@ -200,6 +213,10 @@ func (r *room) negotiate(p *peer, data json.RawMessage) error {
 		return errors.New("意外的会话描述")
 	}
 	p.voice.enabled.Store(s.VoiceRepair)
+	p.net.enabled.Store(s.Adaptive && s.VoiceRepair && !p.ordered)
+	if p.net.enabled.Load() {
+		p.voice.tx.protect(2, time.Now())
+	}
 	p.updates.enabled = s.VideoSync
 	if err := pc.SetRemoteDescription(*d); err != nil {
 		return err

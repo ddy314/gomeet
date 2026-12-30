@@ -116,10 +116,10 @@ func videoLatency(t *testing.T, endpoint func(*testing.T) relay.Endpoint) {
 				return pic != nil
 			})
 			deadline := time.Now().Add(8 * time.Second)
-			for pic.NV12() == nil && !pic.Failed() && time.Now().Before(deadline) {
+			for pic.nv12.Load() == nil && !pic.Failed() && time.Now().Before(deadline) {
 				time.Sleep(time.Millisecond)
 			}
-			if pic.NV12() == nil {
+			if pic.nv12.Load() == nil {
 				t.Fatal("no NV12 frame")
 			}
 			firstFrame := time.Since(epoch) - time.Duration(timestamps[1].Load())
@@ -127,14 +127,17 @@ func videoLatency(t *testing.T, endpoint func(*testing.T) relay.Endpoint) {
 			start := time.Now()
 			aa, bb := a.heard.Load(), b.heard.Load()
 			base := produced.Load()
-			prev := pic.NV12()
+			prev := pic.AcquireNV12()
+			defer func() { prev.Release() }()
 			var samples []time.Duration
 			for time.Since(start) < 3*time.Second {
 				time.Sleep(time.Millisecond)
-				frame := pic.NV12()
+				frame := pic.AcquireNV12()
 				if frame == nil || frame == prev {
+					frame.Release()
 					continue
 				}
+				prev.Release()
 				prev = frame
 				if frame.Width != opts.Width || frame.Height != opts.Height {
 					t.Fatalf("unexpected size %dx%d", frame.Width, frame.Height)

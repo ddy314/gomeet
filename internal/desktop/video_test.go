@@ -264,10 +264,10 @@ func TestScreenFullscreen(t *testing.T) {
 
 type testVideo struct{ yuv *image.YCbCr }
 
-func (*testVideo) NV12() *vcodec.NV12  { return nil }
-func (p *testVideo) YUV() *image.YCbCr { return p.yuv }
-func (*testVideo) Frame() *image.RGBA  { panic("unexpected RGBA fallback") }
-func (*testVideo) Failed() bool        { return false }
+func (*testVideo) AcquireNV12() *vcodec.NV12 { return nil }
+func (p *testVideo) YUV() *image.YCbCr       { return p.yuv }
+func (*testVideo) Frame() *image.RGBA        { panic("unexpected RGBA fallback") }
+func (*testVideo) Failed() bool              { return false }
 
 func TestPlayerYUV(t *testing.T) {
 	solid := func(luma byte) *image.YCbCr {
@@ -296,10 +296,10 @@ func TestPlayerYUV(t *testing.T) {
 
 type testNV12 struct{ frame *vcodec.NV12 }
 
-func (p *testNV12) NV12() *vcodec.NV12 { return p.frame }
-func (*testNV12) YUV() *image.YCbCr    { panic("unexpected planar conversion") }
-func (*testNV12) Frame() *image.RGBA   { panic("unexpected RGBA conversion") }
-func (*testNV12) Failed() bool         { return false }
+func (p *testNV12) AcquireNV12() *vcodec.NV12 { return p.frame }
+func (*testNV12) YUV() *image.YCbCr           { panic("unexpected planar conversion") }
+func (*testNV12) Frame() *image.RGBA          { panic("unexpected RGBA conversion") }
+func (*testNV12) Failed() bool                { return false }
 
 func TestPlayerNV12(t *testing.T) {
 	solid := func(luma byte) *vcodec.NV12 {
@@ -338,4 +338,50 @@ func BenchmarkBitmapUpdateYUV(b *testing.B) {
 			}
 		})
 	}
+}
+
+func TestVoiceStageMotion(t *testing.T) {
+	a := newApp(preferences{Name: "小夏"}, "")
+	state := meeting.State{Invite: meeting.Invite{Code: "123456789"}, Self: meeting.Participant{Member: meeting.Member{Name: "小夏", ID: "a", Muted: true}}}
+	for _, name := range []string{"林溪", "言舟", "晓岚", "子墨", "阿澄"} {
+		state.Others = append(state.Others, meeting.Participant{Member: meeting.Member{ID: name, Name: name}, Status: meeting.Connected})
+	}
+	state.Others[0].Speaking = true
+	a.state.Set(&state)
+	a.inCall.Set(true)
+	a.started = time.Now()
+	a.now.Set(a.started.Add(84 * time.Second))
+	tt := ui.NewTester(a.view, 800, 560)
+	tt.Advance(time.Second)
+	if !tt.HasText("林溪 正在说话") {
+		t.Fatal(tt.Texts())
+	}
+	shot(t, tt, "group")
+	for _, label := range []string{"打开麦克风", "选择音频设备", "开启视频", "共享屏幕", "音量", "离开会议"} {
+		r, ok := tt.Find(label)
+		if !ok || r.W < 44 || r.H < 44 || r.W > 74 {
+			t.Fatalf("missing or oversized control %s %+v", label, r)
+		}
+	}
+	r, _ := tt.Find("共享屏幕")
+	sample := func() color.Color { return tt.Image().At(int(r.X+9), int(r.Y+r.H/2)) }
+	before := sample()
+	if err := tt.Hover("共享屏幕"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	tt.Advance(50 * time.Millisecond)
+	during := sample()
+	tt.Advance(150 * time.Millisecond)
+	after := sample()
+	if before == after || during == before || during == after {
+		t.Fatalf("no intermediate hover color: %v %v %v", before, during, after)
+	}
+	shot(t, tt, "group-hover")
+	tt.PressButton(ui.Point{X: r.X + r.W/2, Y: r.Y + r.H/2}, 0, 1)
+	tt.Advance(180 * time.Millisecond)
+	if sample() == after {
+		t.Fatal("missing pressed state")
+	}
+	shot(t, tt, "group-down")
 }

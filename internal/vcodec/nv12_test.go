@@ -37,6 +37,7 @@ func TestDecodeVideo(t *testing.T) {
 			close(in)
 			n := 0
 			err := DecodeVideo(ctx, in, func(f *NV12) {
+				defer f.Release()
 				size := image.Pt(320, 180)
 				if n == 3 {
 					size = image.Pt(maxWidth, maxHeight)
@@ -66,7 +67,7 @@ func TestLiveNV12(t *testing.T) {
 	}
 	done := make(chan error, 1)
 	go func() {
-		done <- DecodeVideo(ctx, in, func(f *NV12) { cancel() }, func(*image.YCbCr) {}, func(*image.RGBA) {})
+		done <- DecodeVideo(ctx, in, func(f *NV12) { defer f.Release(); cancel() }, func(*image.YCbCr) {}, func(*image.RGBA) {})
 	}()
 	select {
 	case err := <-done:
@@ -135,6 +136,7 @@ func TestDecodeRetry(t *testing.T) {
 		err := decodeStream(ctx, in, []string{"software", "pgmyuv"}, func(mode string, r io.Reader, ready func()) error {
 			if mode == "software" {
 				err := readNV12(r, mode, func(f *NV12) {
+					defer f.Release()
 					if present {
 						ready()
 						widths = append(widths, f.Width)
@@ -150,5 +152,28 @@ func TestDecodeRetry(t *testing.T) {
 		if err != nil || fmt.Sprint(widths) != "[320 320 640]" {
 			t.Fatalf("present=%v widths=%v err=%v", present, widths, err)
 		}
+	}
+}
+
+func TestNV12Retention(t *testing.T) {
+	free := make(chan []byte, 1)
+	pix := []byte{1, 2, 3, 4, 5, 6}
+	f := &NV12{Width: 2, Height: 2, Y: pix[:4:4], UV: pix[4:], pixels: pix, free: free}
+	f.refs.Store(1)
+	if !f.Retain() {
+		t.Fatal("could not acquire display frame")
+	}
+	snapshot := f.YCbCr()
+	f.Release()
+	if len(free) != 0 {
+		t.Fatal("reused visible pixels")
+	}
+	f.Release()
+	if len(free) != 1 || f.Retain() {
+		t.Fatal("reclaimed frame reacquired")
+	}
+	clear(<-free)
+	if snapshot.Y[0] != 1 || snapshot.Cb[0] != 5 {
+		t.Fatal("changed escaped planar snapshot")
 	}
 }

@@ -167,3 +167,43 @@ func BenchmarkInferSSM(b *testing.B) {
 		InferSSM(w, &x, &y, &state, &film)
 	}
 }
+
+func TestRecurrence(t *testing.T) {
+	r := rand.New(rand.NewPCG(12, 34))
+	var d, c, s, ref [1024]float32
+	var film [2048]float32
+	fillSample(r, film[:], 1)
+	fillSample(r, c[:], 2)
+	for i := range d {
+		d[i] = r.Float32()
+	}
+	for h := range 100 {
+		var a [1024]float32
+		fillSample(r, a[:], 2)
+		expect := a
+		cond := &film
+		if h%2 == 0 {
+			cond = nil
+		}
+		recurrence(&a, &d, &c, &s, cond)
+		recurrenceGo(&expect, &d, &c, &ref, cond)
+		if a != expect || s != ref {
+			t.Fatalf("state or output differed at hop %d", h)
+		}
+	}
+}
+
+func BenchmarkRecurrence(b *testing.B) {
+	for _, tc := range []struct {
+		name string
+		fn   func(*[1024]float32, *[1024]float32, *[1024]float32, *[1024]float32, *[2048]float32)
+	}{{"scalar", recurrenceGo}, {"native", recurrence}} {
+		b.Run(tc.name, func(b *testing.B) {
+			var a, d, c, s [1024]float32
+			var film [2048]float32
+			for b.Loop() {
+				tc.fn(&a, &d, &c, &s, &film)
+			}
+		})
+	}
+}

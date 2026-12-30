@@ -69,10 +69,8 @@ func (a *app) roomView() {
 			ui.Row().Style(s.Height(68), s.Gap(12), s.Padding(0, 4, 0, 8)).Children(func() {
 				brand(foreground)
 				ui.Box().Style(s.Width(1), s.Height(20), s.Margin(0, 8), s.Background(line))
-				ui.Show(func() bool { return len(a.state.Get().Others) > 0 || a.state.Get().Self.Camera != nil }, func() {
-					ui.Text(invite.DisplayCode()).Style(s.FontSize(17), s.LetterSpacing(.6), s.FontWeight(s.Medium))
-				})
-				ui.Button("").Label("复制会议号").Style(textAction, s.Width(120), s.Padding(0, 6)).OnClick(copyCode).Children(func() {
+				ui.Text(invite.DisplayCode()).Style(s.FontSize(17), s.LetterSpacing(.6), s.FontWeight(s.Medium))
+				ui.Button("").Label("复制会议号").Style(textAction, feedback, s.Width(120), s.Padding(0, 6)).OnClick(copyCode).Children(func() {
 					ui.Show(func() bool { return copied.Get() == "已复制" }, func() { icon(check, 18) }, func() { icon(copyIcon, 18) })
 					ui.Text(func() string {
 						if copied.Get() != "" {
@@ -123,7 +121,7 @@ func (a *app) roomView() {
 					ui.Text(warning).Style(s.Margin(10, 0, 0, 0), s.FontSize(14), s.TextColor(s.Hex("#ffcd91")), s.TextAlign(s.Center))
 				}
 			})
-			ui.Row().Style(s.Height(88), s.Gap(10), s.Justify(s.Center)).Children(func() {
+			ui.Row().Style(s.Height(96), s.Gap(12), s.Justify(s.Center)).Children(func() {
 				micLabel := func() string {
 					if a.audio.Get().Disabled {
 						return "启用电脑音频"
@@ -134,22 +132,21 @@ func (a *app) roomView() {
 					return "静音"
 				}
 				ui.Row().Style(s.Gap(2)).Children(func() {
-					ui.Button("").Label(micLabel).Tooltip("切换麦克风  Ctrl+M").OnClick(toggle).
-						Style(control, s.Width(127), s.Padding(0, 4, 0, 10), s.Radius(24, 6, 6, 24), s.When(muted, s.TextColor(danger), s.Background(dangerContainer), s.Hover(s.Background(s.Hex("#814442"))))).Children(func() {
-						ui.Show(muted, func() { icon(micOff, 20) }, func() { icon(mic, 20) })
-						ui.Text(micLabel)
+					ui.Button("").Label(micLabel).Tooltip(func() string { return micLabel() + "  Ctrl+M" }).OnClick(toggle).
+						Style(callButton, s.Width(58), s.Radius(26, 6, 6, 26), s.When(muted, s.TextColor(danger), s.Background(dangerContainer), s.Hover(s.Background(s.Hex("#814442"))))).Children(func() {
+						ui.Show(muted, func() { icon(micOff, 23) }, func() { icon(mic, 23) })
 					})
-					a.deviceMenu(control)
+					a.deviceMenu(callButton)
 				})
 				a.videoControls(shareOpen)
 				a.volumeButton()
 				ui.Box().Style(s.Width(1), s.Height(24), s.Margin(0, 6), s.Background(line))
-				action("离开会议", hangup, s.Of(leaveStyle, s.Padding(0, 16)), exit)
+				ui.Button("").Label("离开会议").Tooltip("离开会议").Style(leaveStyle, feedback, s.Width(72), s.Height(52), s.Radius(26), s.Padding(0), s.Pressed(s.Radius(17))).OnClick(exit).Children(func() { icon(hangup, 27) })
 			})
 		})
 	})
 	ui.Dialog(confirm, func(panel ui.Element) {
-		panel.Style(dialog, s.Width(360))
+		panel.Style(dialog, reveal, s.Width(360))
 		ui.Text("离开会议？").Style(s.FontSize(24), s.FontWeight(s.Regular))
 		ui.Row().Style(s.Gap(12), s.Justify(s.End)).Children(func() {
 			ui.Button("取消").Style(ghost, s.Height(40)).OnClick(func() { confirm.Set(false) })
@@ -158,30 +155,66 @@ func (a *app) roomView() {
 	})
 }
 
-func waiting(state *meeting.State) {
-	ui.Column().Style(s.Grow(1), s.MinHeight(0), s.Background(tile), s.Radius(24), s.Gap(12), s.Padding(24),
-		s.Align(s.Center), s.Justify(s.Center)).Children(func() {
-		avatar(state.Self, 0)
-		ui.Text("会议号").Style(s.FontSize(15), s.TextColor(light))
-		ui.Text(state.Invite.DisplayCode()).Style(s.FontSize(40), s.LetterSpacing(1.5), s.FontWeight(s.Medium), s.TextColor(highlight))
-		ui.Text("等待朋友加入").Style(s.FontSize(16), s.TextColor(light))
-		nameTag(state.Self, true)
+func (a *app) voiceStage() {
+	ui.Column().Style(s.Grow(1), s.MinHeight(0), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+		ui.Row().Style(s.Position(s.Absolute), s.Top(12), s.Left(0), s.Right(0), s.Justify(s.Center)).Children(func() {
+			ui.DynamicOn(func() string {
+				for _, p := range a.members() {
+					if p.Speaking && !p.Muted {
+						return p.Name
+					}
+				}
+				return ""
+			}, func(name string) {
+				if name == "" {
+					return
+				}
+				ui.Row().Style(s.Height(36), s.Gap(8), s.Radius(18), s.Padding(0, 16), s.Background(mintContainer), s.TextColor(mint), reveal).Children(func() {
+					icon(wave, 18)
+					ui.Text(name+" 正在说话").Style(s.FontSize(14), s.SingleLine(true), s.MaxWidth(320))
+				})
+			})
+		})
+		ui.Row().Style(s.Width(s.Fill), s.MaxWidth(590), s.When(func() bool { return len(a.state.Get().Others) > 2 }, s.Padding(36, 0, 0, 0)), s.Wrap(true), s.Gap(24), s.Justify(s.Center), s.AlignContent(s.Center)).Children(func() {
+			ui.ForStore(a.members, func(p meeting.Participant) string { return p.ID }, func(peer *ui.Store[meeting.Participant]) {
+				id := ui.Untrack(func() string { return peer.Get().ID })
+				index := 0
+				for i, p := range a.state.Peek().Others {
+					if p.ID == id {
+						index = i + 1
+						break
+					}
+				}
+				ui.Column().Style(s.Width(160), s.NoShrink(true), s.Gap(10), s.Align(s.Center), reveal).Children(func() {
+					avatar(peer, index)
+					ui.Dynamic(func() { member := peer.Get(); nameTag(member, index == 0, false) })
+					ui.Show(func() bool { return len(a.state.Get().Others) == 0 }, func() {
+						ui.Text("等待朋友加入").Style(s.TextColor(light), s.FontSize(14), reveal)
+					})
+					ui.DynamicOn(func() string { return string(peer.Get().Status) }, func(status string) {
+						if status != "" && status != string(meeting.Connected) {
+							ui.Text(status).Style(s.FontSize(13), s.TextColor(s.Hex("#ffcf91")))
+						}
+					})
+				})
+			})
+		})
 	})
 }
 
 func participant(peer *ui.Store[meeting.Participant], index int) {
-	ui.Box().Style(s.MinHeight(0), s.MinWidth(0), s.Radius(20), s.Background(tile), s.BorderWidth(2), s.BorderColor(s.Transparent),
+	ui.Box().Style(s.MinHeight(0), s.MinWidth(0), s.Radius(20), s.Background(tile), s.BorderWidth(2), s.BorderColor(s.Transparent), stateMotion,
 		s.When(func() bool { return peer.Get().Speaking }, s.BorderColor(mint)), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
 		ui.DynamicOn(func() *meeting.Picture { return peer.Get().Camera }, func(pic *meeting.Picture) {
 			if pic != nil {
 				newPlayer(pic).show(ui.Cover)
 			} else {
-				ui.Dynamic(func() { avatar(peer.Get(), index) })
+				avatar(peer, index)
 			}
 		})
 		ui.Dynamic(func() {
 			member := peer.Get()
-			nameTag(member, index == 0)
+			nameTag(member, index == 0, true)
 			if member.Status != "" && member.Status != meeting.Connected {
 				ui.Text(member.Status).Style(s.Position(s.Absolute), s.Right(14), s.Top(12), s.TextColor(s.Hex("#ffcf91")), s.FontSize(13))
 			}
@@ -189,25 +222,27 @@ func participant(peer *ui.Store[meeting.Participant], index int) {
 	})
 }
 
-func avatar(member meeting.Participant, index int) {
-	initial, _ := utf8.DecodeRuneInString(member.Name)
+func avatar(peer *ui.Store[meeting.Participant], index int) {
+	speaking := func() bool { return peer.Get().Speaking && !peer.Get().Muted }
 	col := avatarColors[index%len(avatarColors)]
-	ring := s.Transparent
-	if member.Speaking {
-		ring = mint
-	}
-	ui.Box().Style(s.Width(96), s.Height(96), s.Radius(48), s.BorderWidth(4), s.BorderColor(ring),
-		s.Background(col), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
-		ui.Text(strings.ToUpper(string(initial))).Style(s.FontSize(38), s.FontWeight(s.Medium), s.TextColor(low))
+	ui.Box().Style(s.Width(84), s.Height(84), s.Radius(42), s.Align(s.Center), s.Justify(s.Center), stateMotion,
+		s.When(speaking, s.Background(s.RGBA(139, 214, 193, .17)), s.Scale(1.06))).Children(func() {
+		ui.Box().Style(s.Width(72), s.Height(72), s.Radius(36), s.BorderWidth(3), s.BorderColor(s.Transparent), s.Background(col),
+			s.Align(s.Center), s.Justify(s.Center), stateMotion, s.When(speaking, s.BorderColor(mint))).Children(func() {
+			ui.Text(func() string {
+				initial, _ := utf8.DecodeRuneInString(peer.Get().Name)
+				return strings.ToUpper(string(initial))
+			}).Style(s.FontSize(29), s.FontWeight(s.Medium), s.TextColor(low))
+		})
 	})
 }
 
-func nameTag(p meeting.Participant, self bool) {
+func nameTag(p meeting.Participant, self, overlay bool) {
 	label := p.Name
 	if self {
 		label += "（我）"
 	}
-	ui.Row().Style(s.Position(s.Absolute), s.Left(16), s.Bottom(15), s.Right(14), s.Gap(8), s.When(p.Camera != nil, s.Background(s.RGBA(8, 13, 24, .78)), s.Radius(9), s.Padding(6, 8))).Children(func() {
+	ui.Row().Style(s.When(overlay, s.Position(s.Absolute), s.Left(16), s.Bottom(15), s.Right(14)), s.When(!overlay, s.Justify(s.Center), s.MaxWidth(160)), s.Gap(7), s.When(p.Camera != nil, s.Background(s.RGBA(8, 13, 24, .78)), s.Radius(9), s.Padding(6, 8))).Children(func() {
 		if p.Muted {
 			ui.Icon(micOff).Style(s.FontSize(18), s.TextColor(danger))
 		} else if p.Speaking {

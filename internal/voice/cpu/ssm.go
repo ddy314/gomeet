@@ -23,15 +23,7 @@ func InferSSM(w []float32, input *[2][768]float32, output *[2][128]float32, stat
 	// Only the recurrence depends on hop order. All matrix multiplies can
 	// reuse each row of weights across both hops without adding lookahead.
 	for h := range a {
-		for i, z := range a[h] {
-			d := decay[i]
-			state[i] = d*state[i] + (1-d)*z
-			v := z + c[i]*state[i]
-			if film != nil {
-				v = v*(1+film[i]) + film[1024+i]
-			}
-			a[h][i] = max(0, v)
-		}
+		recurrence(&a[h], (*[1024]float32)(decay), (*[1024]float32)(c), state, film)
 	}
 	w = dense(w, a[0][:], a[1][:], b[0][:], b[1][:], false)
 	w = dense(w, b[0][:], b[1][:], a[0][:], a[1][:], false)
@@ -86,4 +78,17 @@ func linear(w, x0, x1, y0, y1 []float32) {
 		y0[i] += bias
 		y1[i] += bias
 	}
+}
+
+func recurrenceGo(a, decay, c, state *[1024]float32, film *[2048]float32) {
+	for i, z := range a {
+		d := decay[i]
+		state[i] = d*state[i] + (1-d)*z
+		v := z + c[i]*state[i]
+		if film != nil {
+			v = v*(1+film[i]) + film[1024+i]
+		}
+		a[i] = max(0, v)
+	}
+
 }

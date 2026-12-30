@@ -68,3 +68,40 @@ cols:
 	JNZ rows
 	VZEROUPPER
 	RET
+
+// Eight independent channels per iteration. Keep the scalar operation
+// order (no FMA) so recurrence does not accumulate rounding differences.
+TEXT ·recurrenceAVX2(SB), NOSPLIT, $0-40
+ MOVQ a+0(FP), AX
+ MOVQ decay+8(FP), BX
+ MOVQ c+16(FP), CX
+ MOVQ state+24(FP), DX
+ MOVQ film+32(FP), SI
+ XORQ DI, DI
+ VXORPS Y0, Y0, Y0
+ MOVL $0x3f800000, R8
+ MOVD R8, X1
+ VBROADCASTSS X1, Y1
+channels:
+ VMOVUPS (AX)(DI*1), Y2
+ VMOVUPS (BX)(DI*1), Y3
+ VMULPS (DX)(DI*1), Y3, Y4
+ VSUBPS Y3, Y1, Y5
+ VMULPS Y2, Y5, Y5
+ VADDPS Y5, Y4, Y4
+ VMOVUPS Y4, (DX)(DI*1)
+ VMULPS (CX)(DI*1), Y4, Y5
+ VADDPS Y5, Y2, Y2
+ TESTQ SI, SI
+ JZ relu
+ VADDPS (SI)(DI*1), Y1, Y5
+ VMULPS Y5, Y2, Y2
+ VADDPS 4096(SI)(DI*1), Y2, Y2
+relu:
+ VMAXPS Y2, Y0, Y2
+ VMOVUPS Y2, (AX)(DI*1)
+ ADDQ $32, DI
+ CMPQ DI, $4096
+ JNE channels
+ VZEROUPPER
+ RET

@@ -23,26 +23,43 @@ const (
 	bundleHeader    = "\xf9GV1"
 )
 
+// The sender owns a tagged slab until synchronous Conn.Send returns.
+// Incoming packets, in contrast, can outlive a delivery callback.
+type videoSlab [relay.MaxPacket]byte
+
+var videoSlabs = sync.Pool{New: func() any { return new(videoSlab) }}
+
 type bundler struct {
-	mu   sync.Mutex
-	buf  []byte
-	done <-chan struct{}
+	tagged bool
+	mu     sync.Mutex
+	buf    []byte
+	done   <-chan struct{}
 }
 
-func (b *bundler) add(packet []byte, flush bool, done <-chan struct{}, send func([]byte)) {
+func (b *bundler) add(packet []byte, flush, tagged bool, done <-chan struct{}, send func([]byte)) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.done != done {
+	if b.done != done || b.tagged != tagged {
+		b.tagged = tagged
 		b.done, b.buf = done, nil // discard a partial frame on restart
 	}
-	if len(packet)+2+len(bundleHeader) > relay.MaxPacket {
+	offset := 0
+	if tagged {
+		offset = videoHeader
+	}
+	if len(packet)+2+len(bundleHeader)+offset > relay.MaxPacket {
 		return
 	}
 	if len(b.buf)+2+len(packet) > relay.MaxPacket {
 		b.flush(send)
 	}
 	if b.buf == nil {
-		b.buf = append(make([]byte, 0, relay.MaxPacket), bundleHeader...)
+		if tagged {
+			b.buf = videoSlabs.Get().(*videoSlab)[:offset]
+		} else {
+			b.buf = make([]byte, 0, relay.MaxPacket)
+		}
+		b.buf = append(b.buf, bundleHeader...)
 	}
 	b.buf = binary.BigEndian.AppendUint16(b.buf, uint16(len(packet)))
 	b.buf = append(b.buf, packet...)
@@ -52,7 +69,7 @@ func (b *bundler) add(packet []byte, flush bool, done <-chan struct{}, send func
 }
 
 func (b *bundler) flush(send func([]byte)) {
-	if len(b.buf) < reliableMinimum {
+	if !b.tagged && len(b.buf) < reliableMinimum {
 		b.buf = b.buf[:reliableMinimum]
 	}
 	send(b.buf)
@@ -77,12 +94,21 @@ func (l *roomLink) deliver(packet []byte) {
 }
 
 // Keep potentially blocking video writes out of the room loop. The
-// dedicated writer shares the ordered stream with control, but never
-// takes the datagram path used by speech.
+// video writer paces datagrams and stream records independently of speech.
 type videoMessage struct {
+	path    *mediaPath
+	kind    int
+	fast    bool
+	created time.Time
 	message
 	peer context.Context
 	done <-chan struct{}
+}
+
+func (m videoMessage) recycle() {
+	if m.path != nil {
+		videoSlabs.Put((*videoSlab)(m.Packet[:relay.MaxPacket]))
+	}
 }
 
 func (m videoMessage) current() bool {
@@ -97,6 +123,8 @@ func (m videoMessage) current() bool {
 }
 
 type videoQueue struct {
+	pressure       atomic.Int32
+	bytes          *rate.Limiter
 	pending        chan videoMessage
 	space          chan struct{}
 	pace           *rate.Limiter
@@ -115,6 +143,7 @@ func (q *videoQueue) start(ctx context.Context, send func(message) error, fail f
 	q.pending = make(chan videoMessage, 8+4*(MaxMembers-1))
 	q.space = make(chan struct{}, 2)
 	q.pace = rate.NewLimiter(260, 18)
+	q.bytes = rate.NewLimiter(1000000, 32000)
 	reduced := rate.NewLimiter(95, 5)
 	go func() {
 		for {
@@ -126,25 +155,43 @@ func (q *videoQueue) start(ctx context.Context, send func(message) error, fail f
 				case q.space <- struct{}{}:
 				default:
 				}
-				if !m.current() {
-					continue
-				}
-				if q.pace.Wait(ctx) != nil {
-					return
-				}
-				if time.Now().UnixMilli() < q.protectedUntil.Load() && reduced.Wait(ctx) != nil {
-					return
-				}
-				if !m.current() {
-					continue
-				}
-				if send(m.message) != nil {
-					fail()
+				if err := q.write(ctx, m, reduced, send); err != nil {
+					if ctx.Err() == nil {
+						fail()
+					}
 					return
 				}
 			}
 		}
 	}()
+}
+
+func (q *videoQueue) write(ctx context.Context, m videoMessage, reduced *rate.Limiter, send func(message) error) error {
+	defer m.recycle()
+	if !m.current() {
+		return nil
+	}
+	if err := q.pace.Wait(ctx); err != nil {
+		return err
+	}
+	if time.Now().UnixMilli() < q.protectedUntil.Load() {
+		if err := reduced.Wait(ctx); err != nil {
+			return err
+		}
+	}
+	if !m.current() {
+		return nil
+	}
+	if err := q.bytes.WaitN(ctx, len(m.Packet)); err != nil {
+		return err
+	}
+	if !m.current() {
+		return nil
+	}
+	if !m.created.IsZero() && time.Since(m.created) > 85*time.Millisecond {
+		q.pressure.Add(1)
+	}
+	return q.transmit(m, send)
 }
 
 // Allow about one 30 fps interval of queued bundles before applying
@@ -193,11 +240,18 @@ func (r *room) packetWriter(ctx context.Context, id string, soundID *atomic.Uint
 				kind = screen
 			}
 			done, _ := r.video[kind].done.Load().(<-chan struct{})
-			pack[kind].add(packet, packet[1]&128 != 0, done, func(b []byte) {
-				msg := videoMessage{message{Type: "media", To: id, Packet: b}, ctx, done}
+			tagged := p != nil && p.net.enabled.Load()
+			pack[kind].add(packet, packet[1]&128 != 0, tagged, done, func(b []byte) {
+				msg := videoMessage{message: message{Type: "media", To: id, Packet: b}, peer: ctx, done: done, created: time.Now(), kind: kind}
+				if tagged {
+					msg.path = &p.net
+					msg.fast = r.video[kind].fast.Load()
+				}
 				select {
 				case r.vq.pending <- msg:
 				default: // never delay audio when the transport is congested
+					msg.recycle()
+					r.vq.pressure.Add(3)
 				}
 			})
 			return
@@ -253,11 +307,16 @@ func (r *room) rebalance() {
 		budget -= (50*count + batch - 1) / batch
 	}
 	r.vq.pace.SetLimitAt(time.Now(), rate.Limit(max(30, budget)))
+	total := 0
 	for _, v := range r.sources {
 		if v != nil {
-			v.resize(count, r.sources[0] != nil && r.sources[1] != nil)
+			v.resize(count, r.sources[0] != nil && r.sources[1] != nil, r.control.level)
+			total += v.opts.Bitrate * count
 		}
 	}
+	// Leave headroom for SRTP, IDRs and rate-control excursions. QUIC still
+	// controls the actual connection. The byte budget only paces video.
+	r.vq.bytes.SetLimit(rate.Limit(max(160000, total*13/80)))
 }
 
 // In larger meetings aggregate only the independent computer audio track.

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"image"
+	"runtime"
 	"sync/atomic"
 
 	"github.com/ddy314/gomeet/internal/vcodec"
@@ -15,15 +16,17 @@ import (
 // Picture retains a single immutable image. The UI samples at its own refresh
 // rate rather than posting a layout update for every decoded frame.
 type Picture struct {
-	latest  atomic.Pointer[image.RGBA]
-	nv12    atomic.Pointer[vcodec.NV12]
-	yuv     atomic.Pointer[image.YCbCr]
-	failed  atomic.Bool
-	ctx     context.Context
-	started bool
-	input   chan []byte
-	stop    context.CancelFunc
-	needKey bool // owned by the sole packet reader
+	latest    atomic.Pointer[image.RGBA]
+	nv12      atomic.Pointer[vcodec.NV12]
+	yuv       atomic.Pointer[image.YCbCr]
+	failed    atomic.Bool
+	ctx       context.Context
+	started   bool
+	input     chan []byte
+	stop      context.CancelFunc
+	presenter atomic.Pointer[vcodec.Presenter]
+	resumeKey bool
+	needKey   bool // owned by the sole packet reader
 }
 
 // NewPicture wraps an immutable local preview; remote pictures are
@@ -34,9 +37,21 @@ func NewPicture(initial *image.RGBA) *Picture {
 	return p
 }
 
-func (p *Picture) NV12() *vcodec.NV12 { return p.nv12.Load() }
+// AcquireNV12 pins the displayed planes through the next bitmap update.
+// Call Release even when the player has already seen this frame.
+func (p *Picture) AcquireNV12() *vcodec.NV12 {
+	for {
+		f := p.nv12.Load()
+		if f == nil || f.Retain() {
+			return f
+		}
+	}
+}
+
+func (p *Picture) setNV12(f *vcodec.NV12) { p.nv12.Swap(f).Release() }
 func (p *Picture) YUV() *image.YCbCr {
-	if f := p.NV12(); f != nil {
+	if f := p.AcquireNV12(); f != nil {
+		defer f.Release()
 		return f.YCbCr()
 	}
 	return p.yuv.Load()
@@ -46,17 +61,17 @@ func (p *Picture) Failed() bool       { return p.failed.Load() }
 
 func newDecoder(parent context.Context) *Picture {
 	ctx, cancel := context.WithCancel(parent)
-	return &Picture{ctx: ctx, input: make(chan []byte, 5), stop: cancel, needKey: true}
+	return &Picture{ctx: ctx, input: make(chan []byte, 20), stop: cancel, needKey: true}
 }
 
 func (p *Picture) decode() {
-	err := vcodec.DecodeVideo(p.ctx, p.input, p.nv12.Store, func(img *image.YCbCr) {
+	err := vcodec.DecodeVideo(p.ctx, p.input, p.setNV12, func(img *image.YCbCr) {
 		p.yuv.Store(img)
-		p.nv12.Store(nil)
+		p.setNV12(nil)
 	}, func(img *image.RGBA) {
 		p.latest.Store(img)
 		p.yuv.Store(nil)
-		p.nv12.Store(nil)
+		p.setNV12(nil)
 	})
 	if err != nil && p.ctx.Err() == nil {
 		p.failed.Store(true)
@@ -81,10 +96,67 @@ func keyUnit(unit []byte) bool {
 	}
 }
 
-func (p *Picture) push(unit []byte) {
-	if p.failed.Load() || (p.needKey && !keyUnit(unit)) {
+// AttachTexture runs one native player per visible camera or screen.
+func (p *Picture) AttachTexture(surface func(int, uint64, int, int) bool, ended func()) func() {
+	helper := vcodec.NewTexturePresenter(p.ctx, surface)
+	if helper == nil {
+		return nil
+	}
+	if !p.presenter.CompareAndSwap(nil, helper) {
+		helper.Cancel()
+		return nil
+	}
+	go func() {
+		helper.Run()
+		if p.presenter.CompareAndSwap(helper, nil) {
+			ended()
+		}
+	}()
+	return func() { p.presenter.CompareAndSwap(helper, nil); helper.Cancel() }
+}
+
+func (p *Picture) StartFullscreen(leave func()) {
+	helper := vcodec.NewPresenter(p.ctx)
+	if helper == nil {
 		return
 	}
+	if !p.presenter.CompareAndSwap(nil, helper) {
+		helper.Cancel()
+		return
+	}
+	go func() {
+		userExit := helper.Run()
+		if p.presenter.CompareAndSwap(helper, nil) && userExit {
+			leave()
+		}
+	}()
+}
+
+func (p *Picture) StopFullscreen() {
+	if runtime.GOOS != "linux" {
+		return
+	}
+	if h := p.presenter.Swap(nil); h != nil {
+		h.Cancel()
+	}
+}
+
+func (p *Picture) push(unit []byte) {
+	helper := p.presenter.Load()
+	key := (p.needKey || p.resumeKey || helper != nil) && keyUnit(unit)
+	if p.needKey && !key {
+		return
+	}
+	if helper != nil && helper.Submit(unit, key) {
+		// Don't also decode and download pixels for the hidden window.
+		p.needKey = false
+		p.resumeKey = true
+		return
+	}
+	if p.failed.Load() || p.resumeKey && !key {
+		return
+	}
+	p.resumeKey = false
 	select {
 	case p.input <- unit:
 		if !p.started {
@@ -98,7 +170,7 @@ func (p *Picture) push(unit []byte) {
 	}
 }
 
-// Video rides the ordered part of the relay. Reassemble through the marker,
+// After stream/datagram reordering, reassemble through the marker,
 // rejecting damaged or oversized access units until the next IDR.
 type accessUnit struct {
 	fragment byte // nonzero while assembling an RFC 6184 FU-A

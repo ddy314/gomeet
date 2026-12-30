@@ -92,6 +92,7 @@ type room struct {
 	sources         [2]*publisher
 	videoWarning    string
 	vq              videoQueue
+	control         congestion
 	outgoing        chan message
 	media           chan queuedMedia
 	repairs         chan queuedMedia
@@ -305,7 +306,7 @@ func (r *room) loop() error {
 	incoming := r.conn.Events(r.ctx)
 	go r.sendMedia(r.media)
 	go r.sendMedia(r.repairs)
-	repairTick := time.NewTicker(30 * time.Millisecond)
+	repairTick := time.NewTicker(10 * time.Millisecond)
 	defer repairTick.Stop()
 	ticker := time.NewTicker(120 * time.Millisecond)
 	defer ticker.Stop()
@@ -332,6 +333,7 @@ func (r *room) loop() error {
 			return nil
 		case now := <-repairTick.C:
 			r.checkSpeech(now)
+			r.checkPaths(now)
 			continue
 		case now := <-ticker.C:
 			for _, p := range r.peers {

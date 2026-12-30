@@ -244,16 +244,18 @@ func (m *mixer) play(_ context.Context, s *speaker) {
 	}
 	defer func() { m.mu.Lock(); delete(m.feeds, s); m.mu.Unlock() }()
 	var buf [frameSize]float32
+	var scratch [frameSize + maxCorrection]float32
 	var last time.Time
 	for {
 		n, err := s.Read(buf[:])
 		if err != nil {
 			return
 		}
+		pcm := fitPCM(buf[:n], s.correction, &scratch)
 		m.mu.Lock()
 		if !m.blocked {
 			now := time.Now()
-			queuePlayback(m.feeds[s], buf[:n], now.Sub(last) >= 2*frameTime)
+			queuePlayback(m.feeds[s], pcm, now.Sub(last) >= 2*frameTime)
 			last = now
 		}
 		m.mu.Unlock()

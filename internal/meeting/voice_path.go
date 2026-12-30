@@ -35,11 +35,13 @@ type savedVoice struct {
 }
 
 type sentVoice struct {
-	mu        sync.Mutex
-	epoch     uint64
-	slots     [voiceHistory]savedVoice
-	latest    uint16
-	lastReply time.Time
+	mu         sync.Mutex
+	epoch      uint64
+	slots      [voiceHistory]savedVoice
+	latest     uint16
+	depth      int
+	boostUntil time.Time
+	lastReply  time.Time
 }
 
 func sequence(packet []byte) uint16 { return binary.BigEndian.Uint16(packet[2:]) }
@@ -64,20 +66,50 @@ func (v *sentVoice) encode(packet []byte, epoch uint64, now time.Time, redundant
 		v.epoch = epoch
 	}
 	seq := sequence(packet)
-	prev := v.slots[(seq-1)%voiceHistory]
+
 	slot := &v.slots[seq%voiceHistory]
 	slot.at = now
-	slot.packet = append(slot.packet[:0], packet...)
+
 	v.latest = seq
 	// Keep one-packet repair free of a round trip. Never turn a regular
 	// microphone frame into a reliable (video-sized) write.
 	n := voiceHeader + 2 + len(packet)
-	if redundant && len(prev.packet) > 0 && sequence(prev.packet) == seq-1 &&
-		now.Sub(prev.at) < 4*frameTime && n+2+len(prev.packet) <= 740 {
-		buf := voiceRecord(voiceData, epoch, n+2+len(prev.packet))
-		return appendVoice(appendVoice(buf, prev.packet), packet)
+	// Systematic repetition code over encrypted packets. Send the
+	// oldest protected packet first so the receiver needs no new codec.
+	depth := 1
+	if now.Before(v.boostUntil) {
+		depth = v.depth
 	}
-	return appendVoice(voiceRecord(voiceData, epoch, n), packet)
+	used := 0
+	for redundant && used < depth {
+		prior := seq - uint16(used+1)
+		f := v.slots[prior%voiceHistory]
+		if len(f.packet) < 12 || sequence(f.packet) != prior || now.Sub(f.at) >= 4*frameTime || n+2+len(f.packet) > 740 {
+			break
+		}
+		n += 2 + len(f.packet)
+		used++
+	}
+	out := voiceRecord(voiceData, epoch, n)
+	for ; used > 0; used-- {
+		out = appendVoice(out, v.slots[(seq-uint16(used))%voiceHistory].packet)
+	}
+	out = appendVoice(out, packet)
+	// History retains the immutable ciphertext already owned by this
+	// outgoing record. Pion may reuse its input immediately after return.
+	slot.packet = out[len(out)-len(packet):]
+	return out
+}
+
+// Never remove baseline single-loss protection. Hysteresis prevents
+// cycling out of burst protection on one clean report.
+func (v *sentVoice) protect(depth int, now time.Time) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if !now.Before(v.boostUntil) || depth >= v.depth {
+		v.depth = min(3, max(1, depth))
+		v.boostUntil = now.Add(4 * time.Second)
+	}
 }
 
 // A zero count asks for the recent tail when datagrams go silent. Bound
@@ -259,6 +291,19 @@ func (r *room) repairMedia(p *peer, data []byte, epoch uint64) {
 }
 
 func (r *room) receiveMedia(p *peer, packet []byte) {
+	if p.net.enabled.Load() && len(packet) >= 4 {
+		now := time.Now()
+		switch string(packet[:4]) {
+		case videoData:
+			p.net.receiveVideo(packet, now, p.link.deliver)
+			return
+		case pathFeedback:
+			r.consumeReport(p, packet, now)
+			return
+		case voiceData:
+			p.net.observeSpeech(packet, now)
+		}
+	}
 	if len(packet) >= voiceHeader && p.voice.enabled.Load() {
 		now := time.Now()
 		switch string(packet[:4]) {
@@ -275,6 +320,9 @@ func (r *room) receiveMedia(p *peer, packet []byte) {
 			epoch := r.micEpoch.Load()
 			if reply := p.voice.tx.reply(packet, epoch, now); reply != nil {
 				r.vq.protect(now)
+				if p.net.enabled.Load() {
+					p.voice.tx.protect(int(packet[voiceHeader+2])+1, now)
+				}
 				r.repairMedia(p, reply, epoch)
 			}
 			return

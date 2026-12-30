@@ -60,11 +60,12 @@ func (d playbackDraft) balance() {
 // instead of blocking input on a settings file write for each pixel.
 func (a *app) volumeButton() {
 	open := ui.NewSignal(false)
-	anchor := action("音量", volumeIcon, s.Of(control, s.Width(96), s.Padding(0, 12), s.When(open, s.Background(secondaryContainer), s.TextColor(onSecondaryContainer))), func() { open.Set(!open.Peek()) }).Tooltip("调节会议人声和共享声音")
+	anchor := ui.Button("").Label("音量").Tooltip("调节会议人声和共享声音").Style(callButton, s.When(open, activeButton)).OnClick(func() { open.Set(!open.Peek()) })
+	anchor.Children(func() { icon(volumeIcon, 23) })
 	ui.Popover(anchor, open, func(panel ui.Element) {
 		initial := a.levels
 		d := newPlayback(initial)
-		panel.Style(s.Width(392), s.Padding(16, 20, 20, 20), s.Gap(4), s.Background(surface), s.Radius(20), s.BorderWidth(0), s.TextColor(foreground))
+		panel.Style(reveal, s.Width(392), s.Padding(16, 20, 20, 20), s.Gap(4), s.Background(surface), s.Radius(20), s.BorderWidth(0), s.TextColor(foreground))
 		ui.Row().Style(s.Height(40)).Children(func() {
 			ui.Text("播放音量").Style(s.FontSize(18), s.FontWeight(s.Medium))
 			ui.Spacer()
