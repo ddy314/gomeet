@@ -20,7 +20,7 @@ cd gomeet
 
 把收到的 `client.json` 放入 `dist`，双击同目录下的 **`GoMeet.exe`**。视频收发需要在 PATH 中能找到 `ffmpeg.exe`，也可以把它放在程序旁边。只用语音可以省略 FFmpeg。
 
-以后退出 GoMeet，在仓库目录运行 `git pull --ff-only`，再运行 `.\scripts\build.cmd`。更新会保留配置。
+以后退出 GoMeet，在仓库目录运行 `git pull --ff-only`，再运行 `.\scripts\build.cmd`。更新会保留配置。已安装 Visual Studio 的 C++ 桌面开发工具和 Windows SDK 时，脚本还会生成 GPU 直接显示组件。
 
 ### Linux x64
 
@@ -32,7 +32,7 @@ cd gomeet
 ./scripts/build.sh
 ```
 
-脚本同时生成 Linux 和 Windows 客户端。把 `client.json` 放在 `dist/gomeet` 旁边，运行 `./dist/gomeet`。开发时可指定其他路径，例如 `GOMEET_PROFILE=/path/to/client.json go run .`。
+脚本同时生成 Linux 和 Windows 客户端。安装 C++17 编译器、pkg-config 和 libmpv 开发包后，脚本还会生成 Linux 的 GPU 全屏组件。把 `client.json` 放在 `dist/gomeet` 旁边，运行 `./dist/gomeet`。开发时可指定其他路径，例如 `GOMEET_PROFILE=/path/to/client.json go run .`。
 
 ## 开始通话
 
@@ -52,7 +52,7 @@ cd gomeet
 - 点击摄像头图标 使用摄像头。Windows 使用首个 DirectShow 视频设备，Linux 默认打开 `/dev/video0`。
 - 点击带向上箭头的屏幕图标，选整个屏幕或窗口和画质，再点 **开始共享**。Linux 会弹出系统选择器。
 - 点击停止图标 或关闭被共享的窗口，会议号、麦克风和摄像头保持不变。观看者退出共享全屏，回到原会议。双方都更新后，即使服务器仍是旧版，客户端也会确认共享状态，并在通知丢失时重发。
-- 看共享时，点 **全屏**、双击画面或按 **F11**。全屏只显示共享画面。将鼠标移到要看的位置，向上滚动放大，向下滚动缩小。缩放范围为 100% 到 300%，放大后可以拖动画面。触摸板也支持滚动和捏合。按 **Ctrl+0** 让画面适应窗口，按 **Esc** 退出全屏。只想收起成员列表时使用全屏按钮旁的专注模式。
+- 看共享时，点 **全屏**、双击画面或按 **F11**。全屏只显示共享画面。向上滚动放大，向下滚动缩小。内置播放器支持以鼠标位置为中心放大至 300%，也可以拖动和捏合。按 **Ctrl+0** 让画面适应窗口，按 **Esc** 退出全屏。只想收起成员列表时使用全屏按钮旁的专注模式。
 - **共享电脑音频** 每次默认关闭。打开后，即使只分享一个窗口，其他应用的播放声和通知也可能被听见。GoMeet 排除自己的通话声音，麦克风由静音键单独控制。只想让对方听视频时，保持麦克风静音即可。
 - 共享中可在顶部单独开关电脑音频。停止共享或停用电脑音频会关闭声音采集。系统无法隔离应用声音时，会保留画面并提示。开麦时建议戴耳机，避免扬声器的声音透过空气传回麦克风。
 
@@ -72,14 +72,20 @@ cd gomeet
 
 - **Windows 11** 共享整块显示器时，优先尝试 DXGI 和 D3D11 纹理直接送入 NVENC、AMF 或 QSV。窗口、无法确认显示器映射或硬件不兼容时使用 Windows Graphics Capture。
 - **Linux** 可选安装 GStreamer 的 `gst-launch-1.0`、`gst-inspect-1.0` 和 PipeWire、H.264 解析、VA 或 NVIDIA 插件。硬件探测通过后，通过桌面门户授权的 PipeWire 连接采集，尝试导入 DMA-BUF 或上传共享内存帧。此路径只把编码后的画面传给 Go。缺少相关工具或未通过探测时使用原有的桌面门户采集与 FFmpeg 编码。
-- **观看端** 默认在 Windows 尝试 D3D11VA，在 Linux 尝试 CUDA 或 VA-API，失败后回退软件解码。窗口播放器复用 NV12 帧缓冲区，最后一个读者释放之前不会覆盖画面。这条兼容路径仍经过系统内存。
+#### 观看端默认自动选择 GPU 直接显示
 
-#### 可选的 GPU 直接显示
+直接启动客户端即可。GoMeet 会在程序所在目录查找对应组件，用收到的视频检测当前驱动能否直接显示。硬件路径就绪前，内置播放器继续工作。
 
-- **Windows 11** 的摄像头和屏幕共享可试用 Media Foundation 和 MyGo 的 D3D11 共享纹理。安装 Visual Studio 的 C++ 桌面开发工具和 Windows SDK，在 x64 Native Tools 命令提示符中运行 `scripts\build-texture.cmd`。在 PowerShell 中设置 `$env:GOMEET_MYGO_D3D11="1"`，再启动 `.\dist\GoMeet.exe`。解码进程通过 GPU 将 NV12 转为 BGRA，GoMeet 用 NT 句柄和键控互斥量读取纹理。此路径仍需 Windows 显卡实测。
-- **Linux** 的共享全屏可试用独立的 Vulkan 播放窗口。安装 C++17 编译器、pkg-config、带 gpu-next 的 libmpv 开发包和 Vulkan 驱动，运行 `./scripts/build-present.sh`，再用 `GOMEET_GPU_FULLSCREEN=1 ./dist/gomeet` 启动。滚轮缩放，按 **0** 或 **Ctrl+0** 复位，**Esc** 或 **F11** 退出。需要拖动或捏合时使用默认的 MyGo 全屏。
+| 平台 | 自动尝试的场景 | 同目录组件 |
+| --- | --- | --- |
+| Windows 11 | 远端摄像头和屏幕共享，窗口与全屏均支持。Media Foundation 硬解后，GoMeet 验证 D3D11 共享纹理能否在观看端打开，交给 MyGo 绘制。 | `gomeet-texture.exe` |
+| Linux | 全屏观看远端共享时打开独立的 Vulkan 窗口。要求 libmpv 支持 gpu-next，并确认解码输出是 Vulkan、VA-API 或 NVDEC 的硬件表面。普通窗口和摄像头继续使用内置播放器。 | `gomeet-present` |
 
-两个可选程序都只接收压缩视频。初始化失败、超时或进程退出后，窗口解码器可从下一关键帧接手。取消对应环境变量即可恢复默认路径。普通编译和语音通话无需这些额外依赖。
+组件只接收压缩视频。组件缺失、硬件不兼容、启动超时或播放停滞时，GoMeet 自动使用内置播放器。切换回来时要等下一个完整关键帧。内置播放器通过 FFmpeg 在 Windows 尝试 D3D11VA，在 Linux 尝试 CUDA 或 VA-API，再回退到软件解码。请保留 FFmpeg。
+
+常规构建会尝试编译本平台的组件，缺少开发工具时主程序仍可使用。也可以从 [GitHub Actions](https://github.com/ddy314/gomeet/actions/workflows/check.yml) 成功的构建下载对应平台的产物。移动客户端时请把组件一起带上。
+
+如需排查兼容问题，Windows 设置 `GOMEET_MYGO_D3D11=0`，Linux 设置 `GOMEET_GPU_FULLSCREEN=0` 可只关闭直接显示，保留 FFmpeg 硬解。移除变量后恢复自动检测。
 
 如果共享失败或出现花屏，可在启动前设置环境变量，分别排查采集（`GOMEET_SCREEN_CAPTURE=compat`）、编码（`GOMEET_VIDEO_ENCODER=libx264`）和解码（`GOMEET_VIDEO_DECODER=software`）。移除变量后恢复自动探测。
 

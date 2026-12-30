@@ -22,6 +22,24 @@ using Microsoft::WRL::ComPtr;
 
 #define CHECK(expr) do { HRESULT hr_ = (expr); if (FAILED(hr_)) return hr_; } while (0)
 
+// Match MyGo's display adapter on hybrid desktops. The default DXGI
+// adapter in a helper process need not drive the primary display.
+static ComPtr<IDXGIAdapter1> displayAdapter() {
+    ComPtr<IDXGIFactory1> factory;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return {};
+    for (UINT i = 0; ; ++i) {
+        ComPtr<IDXGIAdapter1> adapter;
+        if (FAILED(factory->EnumAdapters1(i, &adapter))) return {};
+        for (UINT j = 0; ; ++j) {
+            ComPtr<IDXGIOutput> output;
+            if (FAILED(adapter->EnumOutputs(j, &output))) break;
+            DXGI_OUTPUT_DESC d{};
+            if (SUCCEEDED(output->GetDesc(&d)) && d.AttachedToDesktop &&
+                !d.DesktopCoordinates.left && !d.DesktopCoordinates.top) return adapter;
+        }
+    }
+}
+
 struct Surface {
     ComPtr<ID3D11Texture2D> texture;
     ComPtr<IDXGIKeyedMutex> mutex;
@@ -81,7 +99,8 @@ struct Decoder {
     }
 
     HRESULT init() {
-        CHECK(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+        auto adapter = displayAdapter();
+        CHECK(D3D11CreateDevice(adapter.Get(), adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE, nullptr,
             D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
             nullptr, 0, D3D11_SDK_VERSION, &dev, nullptr, &context));
         ComPtr<ID3D10Multithread> mt;

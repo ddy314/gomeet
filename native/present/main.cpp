@@ -49,6 +49,7 @@ static int run() {
     // Use the compositor’s Vulkan presentation clock only once. Older
     // mpv versions may not expose the Wayland-specific pacing option.
     mpv_set_option_string(p, "wayland-internal-vsync", "no");
+    mpv_set_option_string(p, "hwdec-software-fallback", "no");
     option(p, "hwdec", "vulkan,vaapi,nvdec");
     if (mpv_initialize(p) < 0) return 2;
     const char *keys[] = {"define-section", "gomeet",
@@ -63,11 +64,30 @@ static int run() {
 
     // This is a single-use child. Do not wait for the demuxer to read
     // another stdin packet at shutdown (the presenter may be paused).
+    if (mpv_observe_property(p, 1, "time-pos", MPV_FORMAT_DOUBLE) < 0) return 2;
     bool ready = false;
+    int64_t lastProgress = 0;
     for (;;) {
         auto *e = mpv_wait_event(p, -1);
-        if (e->event_id == MPV_EVENT_CLIENT_MESSAGE || e->event_id == MPV_EVENT_SHUTDOWN)
-            return 0;
+        if (e->event_id == MPV_EVENT_CLIENT_MESSAGE) {
+            auto *msg = static_cast<mpv_event_client_message *>(e->data);
+            if (msg->num_args && std::string(msg->args[0]) == "leave") {
+                std::puts("leave");
+                std::fflush(stdout);
+                return 0;
+            }
+        }
+        if (e->event_id == MPV_EVENT_SHUTDOWN) return 2;
+        if (ready && e->event_id == MPV_EVENT_PROPERTY_CHANGE) {
+            auto *prop = static_cast<mpv_event_property *>(e->data);
+            const auto now = mpv_get_time_us(p);
+            if (prop->format == MPV_FORMAT_DOUBLE && now - lastProgress >= 250000) {
+                std::puts("frame");
+                std::fflush(stdout);
+                lastProgress = now;
+            }
+            continue;
+        }
         if (e->event_id == MPV_EVENT_END_FILE) return 2;
         if (e->event_id != MPV_EVENT_PLAYBACK_RESTART &&
             !(ready && e->event_id == MPV_EVENT_VIDEO_RECONFIG)) continue;

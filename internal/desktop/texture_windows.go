@@ -23,6 +23,7 @@ type textureEngine struct {
 	fresh         bool
 	wake          func()
 	stop          func()
+	readback      func([]byte) []byte
 }
 type textureHandle struct {
 	handle windows.Handle
@@ -35,6 +36,17 @@ func (p *player) attachTexture(pic *meeting.Picture) {
 	selected := ui.NewSignal[*ui.VideoPlayer](nil)
 	var player *ui.VideoPlayer
 	var disposed bool
+	// A software window cannot draw a GPU-only picture. If MyGo requests
+	// pixels, retire the helper and let the in-window decoder take over.
+	fallback := sync.OnceFunc(func() {
+		view.Post(func() {
+			if !disposed {
+				selected.Set(nil)
+				player.Close()
+			}
+		})
+	})
+	e.readback = func([]byte) []byte { fallback(); return nil }
 	publish := func(pid int, h uint64, w, height int) bool {
 		first, ok := e.update(pid, h, w, height)
 		if first && ok {
@@ -46,13 +58,7 @@ func (p *player) attachTexture(pic *meeting.Picture) {
 		}
 		return ok
 	}
-	stop := pic.AttachTexture(publish, func() {
-		view.Post(func() {
-			if !disposed {
-				selected.Set(nil)
-			}
-		})
-	})
+	stop := pic.AttachTexture(publish, fallback)
 	if stop == nil {
 		return
 	}
@@ -91,11 +97,22 @@ func (e *textureEngine) update(pid int, id uint64, w, h int) (bool, bool) {
 			e.mu.Unlock()
 			return false, false
 		}
+		if len(e.handles) == 0 {
+			// The probe may initialize a driver. Never hold up UI cleanup.
+			e.mu.Unlock()
+			usable := canSampleTexture(tex.handle)
+			e.mu.Lock()
+			if !usable || e.closed {
+				windows.CloseHandle(tex.handle)
+				e.mu.Unlock()
+				return false, false
+			}
+		}
 		tex.shared = video.ShareTexture(uintptr(tex.handle))
 		e.handles[id] = tex
 	}
 	first := e.width == 0
-	e.picture = video.PictureD3D11(tex.shared, w, h, nil)
+	e.picture = video.PictureD3D11(tex.shared, w, h, e.readback)
 	e.width, e.height, e.fresh = w, h, true
 	wake := e.wake
 	e.mu.Unlock()

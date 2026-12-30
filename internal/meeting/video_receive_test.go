@@ -64,3 +64,20 @@ func BenchmarkVideoAssembly(b *testing.B) {
 		}
 	}
 }
+
+func TestResumeAfterPresenterFailure(t *testing.T) {
+	p := newDecoder(t.Context())
+	defer p.stop()
+	p.started = true // inspect the fallback queue before decoding
+	p.resumeKey = true
+	p.push([]byte{0, 0, 1, 0x41, 0x99})
+	if len(p.input) != 0 {
+		t.Fatal("sent an orphaned slice to fallback decoder")
+	}
+	key, _ := fragmentedKey(64)
+	p.push(key)
+	p.push([]byte{0, 0, 1, 0x41, 0x77})
+	if len(p.input) != 2 || !bytes.Equal(<-p.input, key) || p.resumeKey {
+		t.Fatal("did not resume from the next complete keyframe")
+	}
+}

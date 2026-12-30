@@ -26,18 +26,24 @@ type Presenter struct {
 	units   chan []byte
 	queued  atomic.Int64
 	direct  atomic.Bool
-	started bool // sole RTP reader
+	// Progress is reported by the decoder, independently of pipe writes.
+	progress atomic.Uint64
+	// Owned by the sole RTP reader.
+	started      bool
+	seen         uint64
+	waitingSince time.Time
+	lastInput    time.Time
 }
 
 func NewPresenter(parent context.Context) *Presenter {
-	if runtime.GOOS != "linux" || os.Getenv("GOMEET_GPU_FULLSCREEN") != "1" {
+	if runtime.GOOS != "linux" || !autoPresent("GOMEET_GPU_FULLSCREEN") {
 		return nil
 	}
 	return newPresenter(parent, "gomeet-present")
 }
 
 func NewTexturePresenter(parent context.Context, surface func(int, uint64, int, int) bool) *Presenter {
-	if runtime.GOOS != "windows" || os.Getenv("GOMEET_MYGO_D3D11") != "1" || surface == nil {
+	if runtime.GOOS != "windows" || !autoPresent("GOMEET_MYGO_D3D11") || os.Getenv("MYGO_GPU") == "0" || surface == nil {
 		return nil
 	}
 	p := newPresenter(parent, "gomeet-texture.exe")
@@ -47,8 +53,21 @@ func NewTexturePresenter(parent context.Context, surface func(int, uint64, int, 
 	return p
 }
 
+// The helper itself probes the current stream and driver. An explicit
+// FFmpeg decoder selection takes precedence over automatic presentation.
+func autoPresent(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("GOMEET_VIDEO_DECODER"))) {
+	case "", "auto":
+		switch strings.ToLower(strings.TrimSpace(os.Getenv(key))) {
+		case "", "auto", "1", "on", "true":
+			return true
+		}
+	}
+	return false
+}
+
 func newPresenter(parent context.Context, name string) *Presenter {
-	if parent == nil || os.Getenv("GOMEET_VIDEO_DECODER") == "software" {
+	if parent == nil || parent.Err() != nil {
 		return nil
 	}
 	exe, err := os.Executable()
@@ -70,6 +89,19 @@ func (p *Presenter) Cancel() { p.cancel() }
 func (p *Presenter) Submit(unit []byte, key bool) bool {
 	if p.ctx.Err() != nil || (!p.started && !key) {
 		return false
+	}
+	// Watch for a stuck decoder even when it still drains stdin. A static
+	// screen with no arriving frames must not time out the native viewer.
+	if p.direct.Load() {
+		progress := p.progress.Load()
+		now := time.Now()
+		if p.seen != progress || now.Sub(p.lastInput) > time.Second {
+			p.seen, p.waitingSince = progress, now
+		} else if now.Sub(p.waitingSince) > 5*time.Second {
+			p.cancel()
+			return false
+		}
+		p.lastInput = now
 	}
 	if key && len(p.units) > 2 {
 		// A fresh IDR supersedes the entire compressed backlog, particularly
@@ -127,31 +159,64 @@ func (p *Presenter) Run() bool {
 	deadline := time.AfterFunc(5*time.Second, p.cancel)
 	defer deadline.Stop()
 	go p.feed(in)
+	var userExit bool
 	if p.surface != nil {
-		var record [16]byte
-		for {
-			if _, err := io.ReadFull(out, record[:]); err != nil {
-				break
+		p.readSurfaces(out, deadline, cmd.Process.Pid)
+	} else {
+		userExit = p.readStatus(out, deadline)
+	}
+	userExit = userExit && p.ctx.Err() == nil
+	p.cancel()
+	_ = cmd.Wait()
+	return userExit
+}
+
+// Reject invalid, truncated or unimportable textures before switching.
+func (p *Presenter) readSurfaces(out io.Reader, deadline *time.Timer, pid int) {
+	var record [16]byte
+	for {
+		if _, err := io.ReadFull(out, record[:]); err != nil {
+			return
+		}
+		handle := binary.LittleEndian.Uint64(record[:])
+		w, h := int(binary.LittleEndian.Uint32(record[8:])), int(binary.LittleEndian.Uint32(record[12:]))
+		if w < 2 || h < 2 || w > maxWidth || h > maxHeight || handle == 0 || !p.surface(pid, handle, w, h) {
+			return
+		}
+		if !p.direct.Load() {
+			if !deadline.Stop() {
+				return
 			}
-			handle := binary.LittleEndian.Uint64(record[:])
-			w, h := int(binary.LittleEndian.Uint32(record[8:])), int(binary.LittleEndian.Uint32(record[12:]))
-			if w < 2 || h < 2 || w > maxWidth || h > maxHeight || handle == 0 || !p.surface(cmd.Process.Pid, handle, w, h) {
-				break
-			}
-			deadline.Reset(5 * time.Second)
 			p.direct.Store(true)
 		}
-		p.cancel()
-		_ = cmd.Wait()
-		return false
+		p.progress.Add(1)
 	}
-	line, _ := bufio.NewReader(io.LimitReader(out, 64)).ReadString('\n')
-	switch strings.TrimSpace(line) {
-	case "ready vulkan", "ready vaapi", "ready nvdec":
-		deadline.Stop()
-		p.direct.Store(true)
+}
+
+// A clean process exit can also mean an unavailable video output. Only
+// an explicit action in the native window dismisses GoMeet fullscreen.
+func (p *Presenter) readStatus(out io.Reader, deadline *time.Timer) bool {
+	scan := bufio.NewScanner(out)
+	scan.Buffer(make([]byte, 64), 64)
+	for scan.Scan() {
+		switch scan.Text() {
+		case "ready vulkan", "ready vaapi", "ready nvdec":
+			if p.direct.Load() || !deadline.Stop() {
+				return false
+			}
+			p.direct.Store(true)
+		case "frame":
+			if !p.direct.Load() {
+				return false
+			}
+			p.progress.Add(1)
+		case "leave":
+			return true
+		default:
+			return false
+		}
 	}
-	return cmd.Wait() == nil && p.ctx.Err() == nil
+	return false
 }
 
 func (p *Presenter) feed(w io.WriteCloser) {
