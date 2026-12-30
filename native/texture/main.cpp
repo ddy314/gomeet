@@ -5,7 +5,7 @@
 #define _WIN32_WINNT 0x0a00
 #include <windows.h>
 #include <initguid.h>
-#include <d3d10.h>
+#include <d3d10_1.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <mfapi.h>
