@@ -87,22 +87,7 @@ func TestWindowsInvitationHandler(t *testing.T) {
 			}
 			defer func() { _ = client.Process.Kill(); _ = client.Wait() }()
 			if mode == "existing" {
-				// Windows resolves the URL through the handler the first
-				// process registered. Verify the entire quoted command.
-				for {
-					k, err := registry.OpenKey(registry.CURRENT_USER, `Software\Classes\gomeet\shell\open\command`, registry.QUERY_VALUE)
-					if err == nil {
-						got, _, err := k.GetStringValue("")
-						k.Close()
-						if err == nil && strings.EqualFold(got, `"`+exe+`" "%1"`) {
-							break
-						}
-					}
-					if ctx.Err() != nil {
-						t.Fatal("Windows protocol command missing or incorrectly quoted")
-					}
-					time.Sleep(100 * time.Millisecond)
-				}
+				waitForWindowsHandler(t, ctx, exe)
 				uri, err := windows.UTF16PtrFromString(link)
 				if err != nil {
 					t.Fatal(err)
@@ -125,5 +110,37 @@ func TestWindowsInvitationHandler(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Go's TempDir can use an 8.3 alias, whereas the registered command
+// contains the long name. Verify the quoting and the file's identity.
+func waitForWindowsHandler(t *testing.T, ctx context.Context, exe string) {
+	t.Helper()
+	want, err := os.Stat(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var command string
+	for {
+		key, openErr := registry.OpenKey(registry.CURRENT_USER, `Software\Classes\gomeet\shell\open\command`, registry.QUERY_VALUE)
+		if openErr == nil {
+			command, _, err = key.GetStringValue("")
+			key.Close()
+			if err == nil {
+				path, quoted := strings.CutPrefix(command, `"`)
+				path, argument := strings.CutSuffix(path, `" "%1"`)
+				got, statErr := os.Stat(path)
+				if quoted && argument && statErr == nil && os.SameFile(want, got) {
+					t.Logf("Windows registered %s for %s", command, exe)
+					return
+				}
+			}
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("expected handler for %q, got %q (open: %v, read: %v)", exe, command, openErr, err)
+		case <-time.After(100 * time.Millisecond):
+		}
 	}
 }
