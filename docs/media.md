@@ -28,7 +28,7 @@ Ubuntu 24.04 可按以下方式构建本机组件。此脚本同时生成 Window
 
 ```sh
 sudo apt-get install build-essential nasm pkg-config libva-dev libdrm-dev curl xz-utils \
-  libpipewire-0.3-dev libgstreamer-plugins-base1.0-dev libgstreamer1.0-dev libabsl-dev meson ninja-build
+  libpipewire-0.3-dev libgstreamer-plugins-base1.0-dev libgstreamer1.0-dev cmake meson ninja-build
 GOMEET_AEC_SOURCE=1 ./scripts/build.sh
 ```
 

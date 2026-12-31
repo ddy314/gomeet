@@ -71,14 +71,26 @@ jobs:
           foreach ($part in "media","aec","texture","camera","dxgi") {
             if (!(Test-Path "dist\gomeet-$part.dll")) { throw "Missing $part" }
           }
+      - uses: actions/cache@v4
+        id: echo
+        if: runner.os == 'Linux'
+        with:
+          path: |
+            dist/gomeet-aec.so
+            dist/WebRTC-Audio-Processing-LICENSE.txt
+            dist/Abseil-LICENSE.txt
+          key: echo-ubuntu24-x64-${{ hashFiles('scripts/build-aec.sh', 'native/aec/*') }}
       - name: Build Linux client, PipeWire, V4L2 and AEC3
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y libva2 libva-drm2 libdrm2 libatomic1 libabsl-dev meson ninja-build pkg-config g++ libpipewire-0.3-dev libgstreamer-plugins-base1.0-dev libgstreamer1.0-dev
+          sudo apt-get install -y libva2 libva-drm2 libdrm2 libatomic1 cmake meson ninja-build pkg-config g++ libpipewire-0.3-dev libgstreamer-plugins-base1.0-dev libgstreamer1.0-dev
           ldd -r dist/gomeet-media.so | tee "$RUNNER_TEMP/media.libs"
           if grep -E 'not found|undefined symbol' "$RUNNER_TEMP/media.libs"; then exit 1; fi
-          GOMEET_AEC_SOURCE=1 ./scripts/build-aec.sh
+          if [[ "${{ steps.echo.outputs.cache-hit }}" != true ]]; then
+            GOMEET_AEC_SOURCE=1 ./scripts/build-aec.sh
+          fi
+          if readelf -d dist/gomeet-aec.so | grep -E 'NEEDED.*(libabsl|libwebrtc)'; then exit 1; fi
           ./scripts/build-pipewire.sh
           GOMEET_PREBUILT=1 ./scripts/build.sh
           rm dist/GoMeet.exe

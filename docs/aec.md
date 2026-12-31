@@ -7,7 +7,7 @@ Windows 和 Linux x64 上，GoMeet 开麦时自动尝试加载程序同目录的
 ## 构建
 
 - Linux 安装 C++17 编译器、pkg-config、webrtc-audio-processing-1 的开发包，执行 `./scripts/build-aec.sh` 生成 `dist/gomeet-aec.so`。使用系统库的版本在运行时也需要对应的库。
-- Linux 发布构建可设置 `GOMEET_AEC_SOURCE=1`，脚本下载并校验 WebRTC Audio Processing 1.3 源码，静态链接回声消除库。需要 Meson 0.63 以上、Ninja、curl、pkg-config、C/C++ 编译工具和 Abseil 开发包。默认使用四个编译任务，设置 `GOMEET_BUILD_JOBS` 可调整。
+- Linux 发布构建可设置 `GOMEET_AEC_SOURCE=1`，脚本下载并校验 WebRTC Audio Processing 1.3 源码，同时校验并编译该版本指定的 [Abseil 20230125.1](https://codeload.github.com/abseil/abseil-cpp/tar.gz/refs/tags/20230125.1)。两者以静态库链接到组件内，避免依赖构建机的 Abseil 动态库版本。需要 Meson 0.63 以上、CMake、Ninja、curl、pkg-config 和 C/C++ 编译工具。默认使用四个编译任务，设置 `GOMEET_BUILD_JOBS` 可调整。
 - Windows 使用 [MSYS2 UCRT64 的 WebRTC Audio Processing 1.x](https://packages.msys2.org/packages/mingw-w64-ucrt-x86_64-webrtc-audio-processing-1)。在 UCRT64 终端执行下面的命令。脚本将 `gomeet-aec.dll` 和所需 DLL 放到 dist 目录。使用编译好的客户端无需安装编译器。请保留随附的许可证文件。
 
 ```sh
