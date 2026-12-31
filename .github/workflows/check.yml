@@ -74,6 +74,11 @@ jobs:
           foreach ($part in "media","aec","texture","camera","dxgi") {
             if (!(Test-Path "dist\gomeet-$part.dll")) { throw "Missing $part" }
           }
+      - name: Join from the Windows protocol handler and on cold launch
+        if: runner.os == 'Windows'
+        run: |
+          $env:GOMEET_TEST_WINDOWS_BUNDLE = (Resolve-Path dist).Path
+          go test -v -timeout 75s -count=1 -run '^TestWindowsInvitationHandler$' ./internal/desktop
       - uses: actions/cache@v4
         id: echo
         if: runner.os == 'Linux'
@@ -192,6 +197,16 @@ jobs:
           if [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" != "$GITHUB_SHA" ]]; then
             echo 'A newer commit has superseded this build.'
             exit 0
+          fi
+          # A test or documentation change should not restart everyone's
+          # client. Compare against the last release, not just the last push.
+          if [[ "$GITHUB_EVENT_NAME" == push ]] && previous=$(gh release view --json tagName --jq .tagName); then
+            git fetch --quiet --no-tags --depth=1 origin "refs/tags/$previous"
+            if git diff --quiet FETCH_HEAD HEAD -- . ':(exclude)**/*_test.go' ':(exclude).github/**' \
+                ':(exclude)README.md' ':(exclude)docs/*.png' ':(exclude)docs/releases.md'; then
+              echo 'The desktop package has not changed since the previous release.'
+              exit 0
+            fi
           fi
           tag="v$GOMEET_VERSION"
           if gh release view "$tag" >/dev/null 2>&1; then
