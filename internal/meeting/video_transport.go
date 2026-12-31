@@ -201,15 +201,16 @@ func (q *videoQueue) write(ctx context.Context, m videoMessage, reduced *rate.Li
 	return q.transmit(m, send)
 }
 
-// Allow about one 30 fps interval of queued bundles before applying
-// backpressure to capture. The reserved burst space keeps both tracks
-// out of blocking waits inside Pion, where they could stall speech.
+// Queue about one 30 fps interval at the tighter of the two pacers.
+// At 325 kB/s eight full records would wait over 100 ms on our own
+// byte limiter, falsely signalling congestion on every large keyframe.
+// Leave burst space for both tracks so Pion never blocks speech.
 func (q *videoQueue) backlog(now time.Time) int {
 	limit := int(q.pace.Limit())
 	if now.UnixMilli() < q.protectedUntil.Load() {
 		limit = min(limit, 95)
 	}
-	return min(8, limit/30)
+	return max(1, min(8, limit/30, int(q.bytes.Limit())/relay.MaxPacket/30))
 }
 
 func (q *videoQueue) wait(ctx context.Context) bool {

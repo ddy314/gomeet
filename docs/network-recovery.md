@@ -6,7 +6,18 @@
 
 - 新版两人会在有统计样本时约每 80 毫秒反馈一次。多人会按远端人数乘以 40 毫秒，最短 80 毫秒，最长 200 毫秒。与旧版互通时仍按 480 毫秒发送。统计量包含原始语音包的缺口、连续丢失、抖动和视频迟到、过期数量。
 - 两个连续语音包丢失会提高语音冗余。仅凭两个原始包的缺口无法判定播放中断，所以不直接据此降低画面质量。更长的丢包、严重抖动和实际语音补发请求会限制视频，暂停视频重传。
-- 每 80 毫秒检查发送积压和对端反馈。600 毫秒内出现两次压力信号才降档，连续降档至少间隔 800 毫秒。严重本地积压可直接降两档，保持两人屏幕共享 60 帧的目标。稳定至少 15 秒再尝试逐级恢复。编码器切换仍可能短暂停顿。
+- 每 80 毫秒检查发送积压和对端反馈。600 毫秒内出现两次同类压力信号才降档，连续降档至少间隔 800 毫秒。只出现迟到或零星视频包过期时最多降一档。连续报告过期、单次多包过期、严重语音问题或持续积压可继续降档，严重本地积压可直接降两档。
+- 接收端用当前和前一个两秒窗口的最短传输时间估算排队延迟。固定延迟升高后，新基准会在两到四秒内生效。发送端同时按每秒消息数和字节数限制队列深度，避免大关键帧在本机限速器前排队导致反复降档。
+- 稳定六秒后尝试升一档，单次异常不会重新开始计时。若升档后三秒内又出现持续拥塞，下次等待时间加倍，最长 24 秒。升档稳定后三秒解除退避。重建编码器时可能短暂停帧。
+
+两人会议选择「精细」时，按下表限制屏幕视频。保留源画面宽高比，帧率和码率是编码目标，静止桌面的实际输出可能更低。多人会议仍使用按接收人数分配的上限。
+
+| 状态 | 分辨率上限 | 帧/秒 | 视频码率 |
+| --- | --- | --- | --- |
+| 正常 | 2560 × 1440 | 60 | 6.2 Mbps |
+| 一级 | 2560 × 1440 | 30 | 4 Mbps |
+| 二级 | 1920 × 1080 | 20 | 2 Mbps |
+| 三级 | 1280 × 720 | 12 | 0.72 Mbps |
 
 ## 丢包与跨路径乱序
 
@@ -57,7 +68,7 @@
 在仓库根目录执行。第二项只启动回环中继。为复测旧版，可把当前的 `network_probe_test.go` 单独放入旧版代码树。
 
 ```sh
-go test -race -count=1 -run 'VideoRepair|FastFeedback|SlowFeedback|FECRecoverable|VideoShards|DatagramOrdering' ./internal/meeting
+go test -race -count=1 -run 'DetailDelayStep|DetailLossAndRecovery|FailedQualityProbe|VideoBacklogBudget|VideoRepair|FastFeedback|SlowFeedback|FECRecoverable|VideoShards|DatagramOrdering' ./internal/meeting
 GOMEET_MEDIA=cli GOMEET_VIDEO_ENCODER=libx264 GOMEET_VIDEO_DECODER=software \
   GOMEET_NETWORK_TRACE=1 go test -count=1 -v -timeout 90s -run '^TestLocalNetworkTrace$' ./internal/meeting
 ```

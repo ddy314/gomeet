@@ -3,11 +3,13 @@ package meeting
 import (
 	"bytes"
 	"encoding/binary"
+	"image"
 	"math"
 	"slices"
 	"testing"
 	"time"
 
+	"github.com/ddy314/gomeet/internal/vcodec"
 	"golang.org/x/time/rate"
 )
 
@@ -148,8 +150,8 @@ func TestCongestionHysteresis(t *testing.T) {
 	if c.sample(now, true) || !c.sample(now.Add(reportPeriod), true) || c.level != 1 {
 		t.Fatal("pressure detection")
 	}
-	if c.sample(now.Add(3*time.Second), true) || c.sample(now.Add(9*time.Second), false) || !c.sample(now.Add(19*time.Second), false) || c.level != 0 {
-		t.Fatal("unstable recovery")
+	if c.sample(now.Add(3*time.Second), true) || c.sample(now.Add(6*time.Second), false) || !c.sample(now.Add(6*time.Second+reportPeriod), false) || c.level != 0 {
+		t.Fatal("one outlier must neither force a drop nor postpone recovery")
 	}
 	for _, kind := range []int{screen, camera} {
 		for n := 1; n < MaxMembers; n++ {
@@ -166,6 +168,107 @@ func TestCongestionHysteresis(t *testing.T) {
 				prior = v
 			}
 		}
+	}
+}
+
+func TestDetailDelayStep(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		r, p := repairRoom()
+		src := &publisher{kind: screen, quality: HighDetail, adjust: make(chan vcodec.Options, 1)}
+		r.sources[screen] = src
+		r.rebalance()
+		start := time.Now()
+		slowed := false
+		for i := range 210 {
+			elapsed := time.Duration(i) * reportPeriod
+			now := start.Add(elapsed)
+			// Transit time increases once and then remains flat. An older
+			// receiver reports sustained lateness until its baseline expires.
+			offset := time.Duration(0)
+			if elapsed >= 2*time.Second && elapsed < 12*time.Second {
+				offset = 85 * time.Millisecond
+			}
+			for j := range 12 {
+				at := elapsed + time.Duration(j)*time.Millisecond
+				p.net.transit(uint32((at + time.Second - offset).Milliseconds()), start.Add(at))
+			}
+			if legacy && offset != 0 {
+				p.net.late = p.net.video
+			}
+			r.consumeReport(p, p.net.report(now), now)
+			r.checkPaths(now)
+			out := src.opts.FitDesktop(image.Pt(3200, 2000))
+			if out.Width != 2304 || out.Height != 1440 {
+				t.Fatalf("delay shift collapsed detail after %v (legacy=%v): %+v", elapsed, legacy, out)
+			}
+			slowed = slowed || out.FPS == 30
+			if !legacy && elapsed >= 11*time.Second && out.FPS != 60 {
+				t.Fatal("steady path never recovered", out)
+			}
+		}
+		if !slowed {
+			t.Fatal("delay feedback was ignored")
+		}
+	}
+}
+
+func TestDetailLossAndRecovery(t *testing.T) {
+	r, p := repairRoom()
+	src := &publisher{kind: screen, quality: HighDetail, adjust: make(chan vcodec.Options, 1)}
+	r.sources[screen] = src
+	r.rebalance()
+	start := time.Now()
+	var seen [4]bool
+	for i := range 325 {
+		now := start.Add(time.Duration(i) * reportPeriod)
+		p.net.video = 12
+		// Sustained loss must protect audio. A single expired bundle
+		// every 5 seconds afterwards must not pin the lowest tier.
+		if i < 32 || i%63 == 0 {
+			p.net.missing = 1
+		}
+		r.consumeReport(p, p.net.report(now), now)
+		r.checkPaths(now)
+		o := src.opts
+		seen[r.control.level] = true
+		want := [4][3]int{{1440, 60, 6200000}, {1440, 30, 4000000}, {1080, 20, 2000000}, {720, 12, 720000}}
+		if [3]int{o.Height, o.FPS, o.Bitrate} != want[r.control.level] {
+			t.Fatalf("tier %d: %+v", r.control.level, o)
+		}
+		if i == 31 && r.control.level != 3 {
+			t.Fatal("failed to cut rate during sustained loss")
+		}
+	}
+	if seen != [4]bool{true, true, true, true} || r.control.level != 0 {
+		t.Fatal("missing tier or stuck at reduced quality", seen, src.opts)
+	}
+	for n := 2; n < MaxMembers; n++ {
+		for level := range 4 {
+			if adapt(options(screen, HighDetail, n, false), level) != adapt(options(screen, FullHD, n, false), level) {
+				t.Fatalf("detail bypassed room budget (%d viewers, tier %d)", n, level)
+			}
+		}
+	}
+}
+
+func TestFailedQualityProbeBacksOff(t *testing.T) {
+	var c congestion
+	now := time.Now()
+	for i := range 3 {
+		c.sample(now, true)
+		now = now.Add(reportPeriod)
+		if !c.sample(now, true) || c.level != 1 {
+			t.Fatal("did not yield to renewed congestion", c)
+		}
+		wait := recoveryInterval << i
+		if c.sample(now.Add(wait-time.Millisecond), false) || !c.sample(now.Add(wait), false) || c.level != 0 {
+			t.Fatal("wrong recovery delay", wait, c)
+		}
+		now = now.Add(wait + time.Second)
+	}
+	c.sample(now.Add(4*time.Second), false)
+	if c.recovery != 0 || c.probing {
+		t.Fatal("stable path retained backoff")
 	}
 }
 

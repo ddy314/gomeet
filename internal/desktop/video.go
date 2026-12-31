@@ -2,6 +2,7 @@ package desktop
 
 import (
 	"context"
+	"fmt"
 	"image"
 	"math"
 	"runtime"
@@ -110,7 +111,10 @@ func (a *app) sharePanel(open *ui.Signal[bool], panel ui.Element) {
 		})
 	})
 	ui.Column().Style(s.Gap(8)).Children(func() {
-		ui.Text("画质").Style(s.TextColor(light), s.FontSize(14))
+		ui.Row().Style(s.Gap(10), s.Align(s.Center)).Children(func() {
+			ui.Text("画质").Style(s.TextColor(light), s.FontSize(14))
+			ui.Text("以下为两人会议上限，精细模式优先保留文字清晰度").Style(s.FontSize(12), s.TextColor(light))
+		})
 		qualitySelector(quality)
 	})
 	ui.Row().Style(s.Gap(12), s.Background(tile), s.Padding(14), s.Radius(12)).Children(func() {
@@ -166,6 +170,20 @@ func qualitySelector(value *ui.Signal[meeting.Quality]) {
 	}).Label("画质").Style(s.Direction(s.Horizontal), s.Gap(0), s.Height(58), s.Radius(29), s.BorderWidth(1), s.BorderColor(outline), s.Align(s.Stretch))
 }
 
+func screenQualityText(stats meeting.ScreenStats) string {
+	if stats.MaxHeight == 0 {
+		return ""
+	}
+	label := fmt.Sprintf("上限 %dp / %d 帧", stats.MaxHeight, stats.MaxFPS)
+	if stats.Reduced {
+		label = "已降档 · " + label
+	}
+	if stats.FPS > 0 {
+		label += fmt.Sprintf("　编码 %d 帧/秒 · %.2f Mbps", stats.FPS, float64(stats.Kbps)/1000)
+	}
+	return label
+}
+
 func (a *app) sharingBar(pending, computerSound, disabled bool) {
 	ui.Row().Style(s.Height(48), s.Background(mintContainer), s.TextColor(mint), s.Padding(0, 16), s.Radius(11), s.Gap(10), s.Margin(0, 0, 10, 0)).Children(func() {
 		icon(screenIcon, 18)
@@ -174,6 +192,7 @@ func (a *app) sharingBar(pending, computerSound, disabled bool) {
 			return
 		}
 		ui.Text("正在共享屏幕").Style(s.TextColor(mint), s.FontWeight(s.Semibold))
+		ui.Text(func() string { return screenQualityText(a.state.Get().Self.ScreenStats) }).Style(s.FontSize(13), s.SingleLine(true), s.MinWidth(0))
 		ui.Spacer()
 		if disabled {
 			ui.Text("电脑音频已停用").Style(s.FontSize(14))
@@ -302,6 +321,16 @@ func (a *app) sharedStage(screen *screenView) {
 			ui.Row().Style(s.Padding(0, 12), s.Gap(8), s.Height(44), s.NoShrink(true)).Children(func() {
 				ui.Icon(screenIcon).Style(s.Width(17), s.Height(17), s.TextColor(mint))
 				ui.Text(func() string { return a.sharedBy().Name + " 的屏幕" }).Style(s.Grow(1), s.SingleLine(true), s.MinWidth(0), s.FontWeight(s.Medium))
+				ui.Text(func() string {
+					// Sample both GPU surfaces and fallback images on the
+					// existing UI clock without remounting the player.
+					a.now.Get()
+					w, h := screen.video.geometry()
+					if w < 2 || h < 2 {
+						return ""
+					}
+					return fmt.Sprintf("接收 %d × %d", w, h)
+				}).Style(s.FontSize(13), s.TextColor(light), s.NoShrink(true))
 				ui.Show(func() bool { return a.sharedBy().ComputerSound }, func() {
 					ui.Text("电脑音频").Style(s.TextColor(mint), s.FontSize(13))
 				})

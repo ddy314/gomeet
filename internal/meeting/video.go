@@ -175,20 +175,49 @@ type encoderFunc func(context.Context, vcodec.Options, <-chan *image.RGBA, func(
 
 type screenInput func(context.Context, capture.Source, int, func(*image.RGBA)) error
 
+// ScreenStats separates the current quality ceiling from actual H.264
+// output. Neither depends on the size of the viewer's window.
+type ScreenStats struct {
+	MaxHeight, MaxFPS int
+	Reduced           bool
+	FPS, Kbps         int
+}
+
 type publisher struct {
-	kind    int
-	src     capture.Source
-	quality Quality
-	sound   bool // pending permission, owned by the room loop
-	pic     *Picture
-	ctx     context.Context
-	cancel  context.CancelFunc
-	adjust  chan vcodec.Options
-	control atomic.Pointer[vcodec.Control]
-	lastKey time.Time
-	opts    vcodec.Options
-	live    atomic.Bool
-	fps     atomic.Int32
+	kind          int
+	src           capture.Source
+	quality       Quality
+	sound         bool // pending permission, owned by the room loop
+	pic           *Picture
+	ctx           context.Context
+	cancel        context.CancelFunc
+	adjust        chan vcodec.Options
+	control       atomic.Pointer[vcodec.Control]
+	lastKey       time.Time
+	opts          vcodec.Options
+	live          atomic.Bool
+	fps           atomic.Int32
+	frames, bytes atomic.Int64
+	measured      time.Time
+	stats         ScreenStats
+}
+
+// Sample once per second on the room loop. A static desktop may emit few
+// or no pictures. Do not keep displaying the last busy second indefinitely.
+func (v *publisher) screenStats(now time.Time) ScreenStats {
+	o := v.opts
+	if v.measured.IsZero() || v.stats.MaxHeight != o.Height || v.stats.MaxFPS != o.FPS {
+		base := options(screen, v.quality, 1, false)
+		v.stats = ScreenStats{MaxHeight: o.Height, MaxFPS: o.FPS, Reduced: o.Height < base.Height || o.FPS < base.FPS}
+		v.frames.Store(0)
+		v.bytes.Store(0)
+		v.measured = now
+	} else if elapsed := now.Sub(v.measured); elapsed >= time.Second {
+		v.stats.FPS = int(float64(v.frames.Swap(0))/elapsed.Seconds() + 0.5)
+		v.stats.Kbps = int(float64(v.bytes.Swap(0))*8/1000/elapsed.Seconds() + 0.5)
+		v.measured = now
+	}
+	return v.stats
 }
 
 func options(kind int, q Quality, peers int, both bool) vcodec.Options {
@@ -426,6 +455,9 @@ outer:
 					}
 					if v.kind == camera {
 						v.pic.push(unit)
+					} else {
+						v.frames.Add(1)
+						v.bytes.Add(int64(len(unit)))
 					}
 					r.video[v.kind].send(child, &r.vq, unit)
 				}

@@ -51,13 +51,21 @@ func TestShareUI(t *testing.T) {
 	}
 	sharing := state
 	sharing.Self.Screen = &meeting.Picture{}
+	sharing.Self.ScreenStats = meeting.ScreenStats{MaxHeight: 1440, MaxFPS: 30, Reduced: true, FPS: 28, Kbps: 2410}
 	sharing.Self.ComputerSound = true
 	a.state.Set(&sharing)
 	tt.Frame()
 	tt.Advance(time.Second)
 	shot(t, tt, "sending")
-	if !tt.HasText("停止共享") || !tt.HasText("共享电脑音频") {
+	if !tt.HasText("停止共享") || !tt.HasText("共享电脑音频") || !tt.HasText("已降档 · 上限 1440p / 30 帧　编码 28 帧/秒 · 2.41 Mbps") {
 		t.Fatal(tt.Texts())
+	}
+	recovered := sharing
+	recovered.Self.ScreenStats = meeting.ScreenStats{MaxHeight: 1440, MaxFPS: 60}
+	a.state.Set(&recovered)
+	tt.Frame()
+	if !tt.HasText("上限 1440p / 60 帧") {
+		t.Fatal("stale quality after recovery", tt.Texts())
 	}
 	a.session = meeting.New()
 	click(t, tt, "停止共享")
@@ -76,6 +84,9 @@ func TestShareUI(t *testing.T) {
 	tt.Frame()
 	tt.Advance(time.Second)
 	shot(t, tt, "receiving")
+	if !tt.HasText("接收 1280 × 720") {
+		t.Fatal("expected decoded size, independent of window size", tt.Texts())
+	}
 	_, _, blue, _ := tt.Image().At(300, 272).RGBA()
 	if blue < 180*257 {
 		t.Fatal("the shared image is not visible")

@@ -498,6 +498,28 @@ func TestLiveScreenAndSpeech(t *testing.T) {
 	}
 }
 
+func TestScreenStats(t *testing.T) {
+	base := options(screen, HighDetail, 1, false)
+	src := publisher{kind: screen, quality: HighDetail, opts: base}
+	now := time.Now()
+	if got := src.screenStats(now); got != (ScreenStats{MaxHeight: 1440, MaxFPS: 60}) {
+		t.Fatal("incorrect initial ceiling", got)
+	}
+	src.frames.Add(48)
+	src.bytes.Add(600000)
+	if got := src.screenStats(now.Add(2 * time.Second)); got.FPS != 24 || got.Kbps != 2400 {
+		t.Fatal("wrong measured output", got)
+	}
+	if got := src.screenStats(now.Add(3 * time.Second)); got.FPS != 0 || got.Kbps != 0 {
+		t.Fatal("stale measurements on idle screen", got)
+	}
+	src.frames.Add(55)
+	src.opts = adapt(base, 1)
+	if got := src.screenStats(now.Add(4 * time.Second)); got != (ScreenStats{MaxHeight: 1440, MaxFPS: 30, Reduced: true}) {
+		t.Fatal("stale measurements after adjusting", got)
+	}
+}
+
 func TestCaptureCadence(t *testing.T) {
 	var clock captureClock
 	start := time.Unix(100, 0)
@@ -526,6 +548,17 @@ func TestVideoBacklogBudget(t *testing.T) {
 	if q.backlog(now) != 3 || q.backlog(now.Add(2*time.Second)) != 8 {
 		t.Fatal("incorrect voice protection interval")
 	}
+	// A large IDR at a reduced bitrate must not trigger another
+	// reduction just by waiting for the local byte pacer.
+	q.bytes.SetLimit(325000)
+	if got := q.backlog(now.Add(2 * time.Second)); got != 2 {
+		t.Fatalf("byte pacing would make the queue too deep: %d", got)
+	}
+	q.bytes.SetLimit(160000)
+	if q.backlog(now) != 1 {
+		t.Fatal("minimum byte budget exceeded")
+	}
+	q.bytes.SetLimit(1000000)
 	q.pace.SetLimit(30)
 	if q.backlog(now) != 1 {
 		t.Fatal("low bandwidth video queue stalled voice")

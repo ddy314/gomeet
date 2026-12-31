@@ -31,11 +31,12 @@ type mediaPath struct {
 	packets, lost, burst int
 	video, missing, late int
 	origin               time.Time
-	base                 int32
+	base, recent         int32
 	baseSince            time.Time
 	nextReport           time.Time
 	serial, ack          uint32
 	lastFeedback         time.Time
+	previousLoss         bool
 }
 
 // Look at the newest SRTP sequence, never at retries or redundant copies.
@@ -101,17 +102,21 @@ func (l *mediaPath) observeSpeech(data []byte, now time.Time) {
 	l.lastSeq, l.lastVoice = seq, now
 }
 
-// Relative transit delay requires no wall-clock synchronization. Use a
-// periodically renewed minimum to bound clock drift on long meetings.
+// Compare against the minimum of the current and previous 2 s windows.
+// A step in propagation delay must not look like a growing queue for 30 s.
 func (l *mediaPath) transit(stamp uint32, now time.Time) {
+	const window = 2 * time.Second
 	if l.origin.IsZero() {
 		l.origin = now
 	}
 	d := int32(uint32(now.Sub(l.origin).Milliseconds()) - stamp)
-	if l.baseSince.IsZero() || d < l.base || now.Sub(l.baseSince) > 30*time.Second {
-		l.base, l.baseSince = d, now
+	if l.baseSince.IsZero() || now.Sub(l.baseSince) >= 2*window {
+		l.base, l.recent, l.baseSince = d, d, now
+	} else if now.Sub(l.baseSince) >= window {
+		l.base, l.recent, l.baseSince = l.recent, d, l.baseSince.Add(window)
 	}
-	if d-l.base > 70 {
+	l.recent = min(l.recent, d)
+	if d-min(l.base, l.recent) > 70 {
 		l.late++
 	}
 	l.video++
@@ -144,9 +149,10 @@ func (r *room) consumeReport(p *peer, b []byte, now time.Time) {
 	if int32(seq-l.ack) <= 0 || now.Sub(l.lastFeedback) < reportPeriod/2 {
 		return
 	}
-	l.ack, l.lastFeedback = seq, now
 	received, lost, burst, jitter := int(b[8]), int(b[9]), int(b[10]), int(b[11])
 	video, missing, late := int(b[12]), int(b[13]), int(b[14])
+	repeatedLoss := missing != 0 && l.previousLoss && now.Sub(l.lastFeedback) <= pressureInterval
+	l.ack, l.lastFeedback, l.previousLoss = seq, now, missing != 0
 	if burst >= 2 || lost >= 2 || jitter >= 12 {
 		p.voice.tx.protect(max(2, burst), now)
 	}
@@ -157,42 +163,63 @@ func (r *room) consumeReport(p *peer, b []byte, now time.Time) {
 	if voicePressure || missing >= 2 {
 		r.vq.protect(now)
 	}
-	// Do not restart an encoder for a single isolated loss. Require
-	// persistent queueing, video loss or substantial microphone trouble.
-	if late >= 2 && late*4 >= video || missing >= 1 || voicePressure {
+	// A delay shift or sparse video expiry alone can justify trimming the
+	// rate once, but never a cascade to the lowest resolution. Old peers
+	// may report every packet as late for up to 30 seconds after a shift.
+	if voicePressure || missing >= 2 || repeatedLoss {
 		r.control.remote = true
+	} else if late >= 2 && late*4 >= video || missing == 1 {
+		r.control.caution = true
 	}
 }
+
+const (
+	pressureInterval = 600 * time.Millisecond // includes legacy 480 ms reports
+	recoveryInterval = 6 * time.Second
+)
 
 type congestion struct {
-	level, stress          int
-	remote                 bool
+	level                  int
+	remote, caution        bool
+	lastHard, lastSoft     time.Time
 	next, changed, lastBad time.Time
+	probing                bool
+	recovery               time.Duration
 }
 
-// Reduce sharply on sustained pressure. A stable interval is required for
-// each recovery step since changing the active encoder costs a keyframe.
+// Count pairs, not empty ticks between reports. Isolated loss must not
+// restart the recovery timer. Keep weak and strong evidence separate.
 func (c *congestion) sample(now time.Time, pressured bool) bool {
-	// Mixed-version feedback intervals range from 80 to 480 ms. A tick
-	// without a report is not evidence of recovery on slower paths.
-	if now.Sub(c.lastBad) > 600*time.Millisecond {
-		c.stress = 0
-	}
+	hard := pressured && now.Sub(c.lastHard) <= pressureInterval
+	soft := c.caution && now.Sub(c.lastSoft) <= pressureInterval
 	if pressured {
-		c.stress++
+		c.lastHard = now
+	}
+	if c.caution {
+		c.lastSoft = now
+	}
+	if hard || soft && c.level <= 1 {
 		c.lastBad = now
 	}
 	old := c.level
-	if pressured && c.stress >= 2 && now.Sub(c.changed) >= 800*time.Millisecond {
+	if (hard || soft && c.level == 0) && now.Sub(c.changed) >= 800*time.Millisecond {
 		c.level = min(3, c.level+1)
-	} else if !pressured && c.level > 0 && now.Sub(c.lastBad) >= 15*time.Second && now.Sub(c.changed) >= 15*time.Second {
+		// Back off after a failed probe on a genuinely limited uplink.
+		if c.probing && now.Sub(c.changed) <= 3*time.Second {
+			c.recovery = min(4*recoveryInterval, 2*max(recoveryInterval, c.recovery))
+		}
+		c.probing = false
+	} else if !pressured && c.level > 0 && now.Sub(c.lastBad) >= max(recoveryInterval, c.recovery) && now.Sub(c.changed) >= recoveryInterval {
 		c.level--
+		c.probing = true
+	} else if c.probing && now.Sub(c.changed) > 3*time.Second {
+		c.probing, c.recovery = false, 0
 	}
 	if old == c.level {
 		return false
 	}
 	c.changed = now
-	c.stress = 0
+	c.lastHard, c.lastSoft = time.Time{}, time.Time{}
 	return true
 }
 
@@ -234,16 +261,21 @@ func (r *room) checkPaths(now time.Time) {
 		}
 		r.rebalance()
 	}
-	c.remote = false
+	c.remote, c.caution = false, false
 }
 
-// Prefer fewer pixels to fewer refreshes. All ceilings are applied after
-// the user's quality choice and the room's fan-out limit.
+// Apply these ceilings after the quality choice and the room fan-out cap.
 func adapt(o vcodec.Options, level int) vcodec.Options {
 	if level == 0 {
 		return o
 	}
-	tier := []struct{ w, h, fps, rate int }{{}, {1600, 900, 60, 2700000}, {1280, 720, 60, 1500000}, {960, 540, 30, 720000}}[level]
+	type ceiling struct{ w, h, fps, rate int }
+	tier := [...]ceiling{{}, {1600, 900, 60, 2700000}, {1280, 720, 60, 1500000}, {960, 540, 30, 720000}}[level]
+	if !o.Camera && o.Height == 1440 {
+		// One viewer, HighDetail. Spend the limited bits on legible text
+		// before motion. Keep the same emergency bitrate as the other modes.
+		tier = [...]ceiling{{}, {2560, 1440, 30, 4000000}, {1920, 1080, 20, 2000000}, {1280, 720, 12, 720000}}[level]
+	}
 	if o.Camera {
 		tier.w, tier.h, tier.fps, tier.rate = 640, 360, 24, 600000/level
 	}

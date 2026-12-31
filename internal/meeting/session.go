@@ -30,6 +30,7 @@ type Participant struct {
 	Status        string
 	Camera        *Picture
 	Screen        *Picture
+	ScreenStats   ScreenStats // local encoder only
 	ComputerSound bool
 	ScreenPending bool
 }
@@ -170,6 +171,7 @@ func (r *room) publish() {
 	if v := r.sources[screen]; v != nil {
 		state.Self.Screen = v.pic
 		state.Self.ScreenPending = !v.live.Load()
+		state.Self.ScreenStats = v.screenStats(time.Now())
 	}
 	state.Self.ComputerSound = r.soundSharing
 	if state.Warning == "" {
