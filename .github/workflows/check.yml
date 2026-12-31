@@ -75,7 +75,9 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y libabsl-dev meson ninja-build pkg-config g++ libpipewire-0.3-dev libgstreamer-plugins-base1.0-dev libgstreamer1.0-dev
+          sudo apt-get install -y libva2 libva-drm2 libdrm2 libatomic1 libabsl-dev meson ninja-build pkg-config g++ libpipewire-0.3-dev libgstreamer-plugins-base1.0-dev libgstreamer1.0-dev
+          ldd -r dist/gomeet-media.so | tee "$RUNNER_TEMP/media.libs"
+          if grep -E 'not found|undefined symbol' "$RUNNER_TEMP/media.libs"; then exit 1; fi
           GOMEET_AEC_SOURCE=1 ./scripts/build-aec.sh
           ./scripts/build-pipewire.sh
           GOMEET_PREBUILT=1 ./scripts/build.sh

@@ -16,7 +16,7 @@
 
 程序等到能绘制首张纹理后才切换。Linux 的 DRM 格式、修饰符和显卡必须能互操作，Windows 需要能在同一适配器上打开纹理。窗口和全屏共用画面。直接导入消除了解码图像通过 CPU 回传的步骤，显卡内部仍可能转换或复制纹理。跨显卡、通用编码和普通上传路径可能经过主存。DXGI 路径未单独叠加硬件光标。相同尺寸和帧率下，支持热更新的编码器可直接调节码率。改变尺寸、帧率或驱动拒绝更新时会重建编码器，画面可能短暂停顿。
 
-Linux 需要 GTK 4、中文字体、PulseAudio 或 PipeWire-Pulse。桌面共享需要 PipeWire 和对应桌面的 xdg-desktop-portal 后端。发行版还需提供 libstdc++、libva、libva-drm 和 libdrm。GStreamer 采集需要相应的 PipeWire、视频源、H.264 解析和编码插件。参见 [PipeWire 说明](https://github.com/ddy314/gomeet/blob/main/docs/pipewire.md) 和 [AEC3 说明](https://github.com/ddy314/gomeet/blob/main/docs/aec.md)。
+Linux 需要 GTK 4、中文字体、PulseAudio 或 PipeWire-Pulse。桌面共享需要 PipeWire 和对应桌面的 xdg-desktop-portal 后端。发行版还需提供 libstdc++、libva、libva-drm 和 libdrm。在 Ubuntu 24.04 可用 `sudo apt install libva2 libva-drm2 libdrm2 libstdc++6 libatomic1` 补齐视频组件依赖。即使仅用软件解码也需要加载这些库。GStreamer 采集需要相应的 PipeWire、视频源、H.264 解析和编码插件。参见 [PipeWire 说明](https://github.com/ddy314/gomeet/blob/main/docs/pipewire.md) 和 [AEC3 说明](https://github.com/ddy314/gomeet/blob/main/docs/aec.md)。
 
 ## 从源码构建
 

@@ -8,7 +8,7 @@ GoMeet 是面向 Windows 11 和 Linux 的小型会议应用。最多 6 人可以
 
 1. 在 [GitHub Actions](https://github.com/ddy314/gomeet/actions/workflows/check.yml) 打开最近一次成功的 main 构建。从 Artifacts 下载 **GoMeet-Windows-x64** 或 **GoMeet-Linux-x64**，完整解压。以 `codec-` 开头的包只包含编解码组件。
 2. 向服务器管理员私下索取 **`client.json`**，放在主程序旁。它含有服务器地址、证书和访问密钥。只发给可信的参会人，勿上传到公开仓库。
-3. Windows 11 双击 **GoMeet.exe**。Linux 在解压目录中运行 `chmod +x gomeet && ./gomeet`。Linux 需要 GTK 4、中文字体、PulseAudio 或 PipeWire-Pulse，Wayland 共享需要 PipeWire 和桌面门户。
+3. Windows 11 双击 **GoMeet.exe**。Linux 在解压目录中运行 `chmod +x gomeet && ./gomeet`。Linux 需要 GTK 4、中文字体、PulseAudio 或 PipeWire-Pulse 和[视频运行库](docs/media.md#视频怎么处理)。Wayland 共享需要 PipeWire 和桌面门户。
 
 完整包自带 H.264 编解码组件，无需另外安装 FFmpeg 命令行或编译器。更新时先退出程序，保留自己的配置，成套更新主程序及同目录的库。
 
