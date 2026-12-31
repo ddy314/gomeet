@@ -57,7 +57,7 @@ jobs:
         if: runner.os == 'Windows'
         with:
           msystem: UCRT64
-          install: mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-pkgconf mingw-w64-ucrt-x86_64-webrtc-audio-processing-1
+          install: mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-pkgconf mingw-w64-ucrt-x86_64-abseil-cpp mingw-w64-ucrt-x86_64-webrtc-audio-processing-1
       - name: Build Windows audio processor
         if: runner.os == 'Windows'
         shell: msys2 {0}
@@ -83,11 +83,14 @@ jobs:
       - name: Test packaged media without a CLI
         shell: bash
         run: |
+          export CGO_ENABLED=0
           go test -c -o dist/codec.test.exe ./internal/vcodec
           GOMEET_CHECK_INSTALL=1 ./dist/codec.test.exe -test.v -test.run '^TestInstalledMedia$'
           go test -c -o dist/aec.test.exe ./internal/aec
           GOMEET_TEST_AEC=1 ./dist/aec.test.exe -test.v
-          rm dist/{codec,aec}.test.exe
+          go test -c -o dist/meeting.test.exe ./internal/meeting
+          GOMEET_CHECK_INSTALL=1 ./dist/meeting.test.exe -test.v -test.timeout=90s -test.run '^TestPackagedCall$'
+          rm dist/{codec,aec,meeting}.test.exe
       - uses: actions/upload-artifact@v4
         with:
           name: GoMeet-${{ runner.os }}-x64

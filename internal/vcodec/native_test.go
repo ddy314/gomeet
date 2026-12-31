@@ -96,3 +96,22 @@ func TestInstalledMedia(t *testing.T) {
 		})
 	}
 }
+
+func TestParkNativeDecoder(t *testing.T) {
+	calls, closed := 0, 0
+	a := mediaAPI{
+		decoder: func(int32) uintptr { calls++; return uintptr(calls) },
+		decode:  func(uintptr, *byte, int32, *int32) int32 { return 0 },
+		close:   func(uintptr) { closed++ },
+	}
+	input := make(chan []byte, 5)
+	key := []byte{0, 0, 0, 1, 7, 1, 2, 3, 0, 0, 0, 1, 8, 1, 0, 0, 0, 1, 5, 1}
+	input <- key
+	input <- nil
+	input <- []byte{0, 0, 0, 1, 1, 1}
+	input <- key
+	close(input)
+	if err := a.decodeVideo(t.Context(), input, nil); err != nil || calls != 2 || closed != 2 {
+		t.Fatalf("reopens %d closes %d error %v", calls, closed, err)
+	}
+}

@@ -88,6 +88,11 @@ func (a *mediaAPI) decodeVideo(ctx context.Context, in <-chan []byte, emit func(
 			unit = b
 		}
 		if len(unit) == 0 || len(unit) > maxUnit {
+			if handle != 0 {
+				a.close(handle)
+				handle = 0
+			}
+			free = make(chan []byte, 3)
 			waitKey = true
 			continue
 		}

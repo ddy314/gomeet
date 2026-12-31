@@ -1,5 +1,6 @@
 // The capture worker owns this object. No C++ method runs in the speaker
 // callback. The bridge borrows PCM buffers only for the duration of a call.
+#include <memory>
 #include <modules/audio_processing/include/audio_processing.h>
 #include <api/scoped_refptr.h>
 

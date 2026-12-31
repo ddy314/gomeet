@@ -24,6 +24,7 @@ type Picture struct {
 	input     chan []byte
 	stop      context.CancelFunc
 	presenter atomic.Pointer[vcodec.Presenter]
+	refresh   atomic.Bool // direct output ended, even if the desktop has gone idle
 	resumeKey bool
 	needKey   bool // owned by the sole packet reader
 }
@@ -105,13 +106,39 @@ func (p *Picture) AttachTexture(surface func(*vcodec.Surface) bool, ended func()
 		helper.Cancel()
 		return nil
 	}
+	detach := func() bool {
+		if !p.presenter.CompareAndSwap(helper, nil) {
+			return false
+		}
+		if helper.Direct() {
+			p.refresh.Store(true)
+		}
+		return true
+	}
+	// Retire a stalled surface when its watchdog fires, independently
+	// of any driver call still unwinding on the dedicated thread.
+	go helper.Run()
 	go func() {
-		helper.Run()
-		if p.presenter.CompareAndSwap(helper, nil) {
+		<-helper.Done()
+		if detach() {
 			ended()
 		}
 	}()
-	return func() { p.presenter.CompareAndSwap(helper, nil); helper.Cancel() }
+	return func() { detach(); helper.Cancel() }
+}
+
+// We own the only sender of this buffered channel. Drop obsolete work,
+// then let the fallback decoder release its device and reference frames.
+// The last displayed bitmap remains valid until a fresh IDR arrives.
+func (p *Picture) parkDecoder() {
+	for {
+		select {
+		case <-p.input:
+		default:
+			p.input <- nil
+			return
+		}
+	}
 }
 
 func (p *Picture) push(unit []byte) {
@@ -121,7 +148,9 @@ func (p *Picture) push(unit []byte) {
 		return
 	}
 	if helper != nil && helper.Submit(unit, key) {
-		// Don't also decode and download pixels for the hidden window.
+		if p.started && !p.resumeKey {
+			p.parkDecoder()
+		}
 		p.needKey = false
 		p.resumeKey = true
 		return
@@ -132,6 +161,9 @@ func (p *Picture) push(unit []byte) {
 	p.resumeKey = false
 	select {
 	case p.input <- unit:
+		if key {
+			p.refresh.Store(false)
+		}
 		if !p.started {
 			p.started = true
 			go p.decode()

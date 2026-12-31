@@ -79,11 +79,13 @@ func (r *room) requestVideoRepair(p *peer, now time.Time) {
 				r.repairMedia(p, videoRequestPacket(kind, announceTail, last), 0)
 			}
 		}
-		if p.video[kind].Load() == nil {
+		pic := p.video[kind].Load()
+		if pic == nil {
 			w.needIDR.Store(false)
 			continue
 		}
-		if w.needIDR.Load() && !now.Before(w.nextRequest) {
+		if (w.needIDR.Load() || pic.refresh.Load()) && !now.Before(w.nextRequest) {
+			pic.refresh.Store(false)
 			w.needIDR.Store(false)
 			w.nextRequest = now.Add(idrInterval)
 			r.repairMedia(p, videoRequestPacket(kind, requestIDR, 0), 0)

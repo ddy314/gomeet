@@ -217,7 +217,7 @@ func TestLocalVideoRepair(t *testing.T) {
 			return nil
 		}
 		s.encode = func(ctx context.Context, o vcodec.Options, frames <-chan *image.RGBA, emit func([]byte)) error {
-			o.Encoder = "libx264"
+			o.Encoder = softwareEncoder()
 			return vcodec.Encode(ctx, o, frames, func(data []byte) {
 				// Lose the IDR itself. Dropping an arbitrary delta just
 				// before a periodic keyframe can legitimately avoid PLI.
@@ -345,5 +345,27 @@ func TestSlowFeedbackStillAdapts(t *testing.T) {
 	}
 	if c.level != 1 {
 		t.Fatal("legacy feedback was forgotten between samples")
+	}
+}
+
+func TestVideoRepairIdleSurfaceFallback(t *testing.T) {
+	r, p := repairRoom()
+	pic := newDecoder(t.Context())
+	defer pic.stop()
+	p.video[screen].Store(pic)
+	for range cap(pic.input) {
+		pic.input <- []byte{3}
+	}
+	pic.parkDecoder()
+	if len(pic.input) != 1 || <-pic.input != nil {
+		t.Fatal("stale work after handoff")
+	}
+	pic.refresh.Store(true)
+	now := time.Now()
+	r.requestVideoRepair(p, now)
+	dequeueVideo(t, r, requestIDR)
+	r.requestVideoRepair(p, now.Add(time.Second))
+	if len(r.media) != 0 {
+		t.Fatal("repeated idle request")
 	}
 }

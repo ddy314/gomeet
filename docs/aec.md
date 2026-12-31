@@ -11,7 +11,7 @@ Windows 和 Linux x64 上，GoMeet 开麦时自动尝试加载程序同目录的
 - Windows 使用 [MSYS2 UCRT64 的 WebRTC Audio Processing 1.x](https://packages.msys2.org/packages/mingw-w64-ucrt-x86_64-webrtc-audio-processing-1)。在 UCRT64 终端执行下面的命令。脚本将 `gomeet-aec.dll` 和所需 DLL 放到 dist 目录。使用编译好的客户端无需安装编译器。请保留随附的许可证文件。
 
 ```sh
-pacman -S --needed mingw-w64-ucrt-x86_64-{gcc,pkgconf,webrtc-audio-processing-1}
+pacman -S --needed mingw-w64-ucrt-x86_64-{gcc,pkgconf,abseil-cpp,webrtc-audio-processing-1}
 ./scripts/build-aec.sh
 ```
 

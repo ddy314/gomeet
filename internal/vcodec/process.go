@@ -33,7 +33,7 @@ func Path() string {
 	return path
 }
 
-func Available() bool { return Path() != "" }
+func Available() bool { return nativeMedia() != nil || Path() != "" }
 
 func command(ctx context.Context, path string, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, path, append([]string{"-nostdin", "-hide_banner"}, args...)...)

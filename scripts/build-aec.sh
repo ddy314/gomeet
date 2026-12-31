@@ -20,7 +20,8 @@ if [[ ${GOMEET_AEC_SOURCE:-0} == 1 && $(uname -s) == Linux ]]; then
     export PKG_CONFIG_PATH="$work/local/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
 fi
 pkg-config --atleast-version=1.0 "$pkg" || {
-    echo "WebRTC Audio Processing 1.x development files are missing." >&2
+    pkg-config --print-errors --cflags "$pkg" >&2 || true
+    echo "Install WebRTC Audio Processing 1.x and Abseil development files." >&2
     exit 1
 }
 flags=(-std=c++17 -O2 -shared -s)

@@ -92,7 +92,7 @@ func TestLiveReceiveBalance(t *testing.T) { testReceiveBalance(t, liveEndpoint(t
 // to the actual output callback. The mixer has no physical device attached.
 func testReceiveBalance(t *testing.T, server relay.Endpoint) {
 	if !vcodec.Available() {
-		t.Skip("requires local FFmpeg")
+		t.Skip("requires video components")
 	}
 	a := start(t, Config{Create: true, Server: server, Name: "A", MicOn: true, Audio: Audio{NoiseDisabled: true}}, 450, 900, func(s *Session) {
 		s.loopback = computerTone

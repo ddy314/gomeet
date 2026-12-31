@@ -93,8 +93,8 @@ func decoderOrder() []string {
 }
 
 // DecodeVideo transfers one reference per NV12 frame to emit. Release it
-// when its planes are no longer displayed. DecodeVideo keeps the native 4:2:0 layout all the way to the UI. Fall
-// back to the older image encoders for stripped-down FFmpeg builds.
+// when its planes are no longer displayed. A nil unit parks the in-process
+// decoder until fresh sequence headers arrive after texture handoff.
 func DecodeVideo(ctx context.Context, input <-chan []byte, emit func(*NV12), planar func(*image.YCbCr), rgba func(*image.RGBA)) error {
 	if a := nativeMedia(); a != nil {
 		if err := a.decodeVideo(ctx, input, emit); err == nil || ctx.Err() != nil || Path() == "" {

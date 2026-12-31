@@ -8,6 +8,7 @@ import (
 	"image/color"
 	"image/draw"
 	"math"
+	"os"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -62,9 +63,31 @@ func computerTone(ctx context.Context, emit func([]float32)) error {
 	}
 }
 
+// Prefer the same software encoder on hosts with and without a GPU.
+func softwareEncoder() string {
+	if vcodec.Path() == "" {
+		return "openh264"
+	}
+	return "libx264"
+}
+
+func TestPackagedCall(t *testing.T) {
+	if os.Getenv("GOMEET_CHECK_INSTALL") != "1" {
+		t.Skip("run beside native libraries")
+	}
+	t.Setenv("PATH", t.TempDir())
+	t.Setenv("GOMEET_VIDEO_DECODER", "software")
+	if vcodec.Path() != "" || !vcodec.Available() {
+		t.Fatal("expected only in-process media")
+	}
+	t.Run("Tracks", TestShareAndCamera)
+	t.Run("StopShare", TestStopShareKeepsSpeech)
+	t.Run("Repair", TestLocalVideoRepair)
+}
+
 func testVideoCall(t *testing.T, server relay.Endpoint, quality Quality) {
 	if !vcodec.Available() {
-		t.Skip("requires local FFmpeg")
+		t.Skip("requires video components")
 	}
 	opt := options(screen, quality, 1, false)
 	size := image.Pt(opt.Width, opt.Height)
@@ -81,7 +104,7 @@ func testVideoCall(t *testing.T, server relay.Endpoint, quality Quality) {
 			return computerTone(ctx, emit)
 		}
 		s.encode = func(ctx context.Context, o vcodec.Options, frames <-chan *image.RGBA, emit func([]byte)) error {
-			o.Encoder = "libx264"
+			o.Encoder = softwareEncoder()
 			if o.Camera {
 				input := make(chan *image.RGBA, 1)
 				frames = input
@@ -210,7 +233,7 @@ func TestLiveStopShare(t *testing.T) {
 
 func testStopShareKeepsSpeech(t *testing.T, server relay.Endpoint) {
 	if !vcodec.Available() {
-		t.Skip("requires local FFmpeg")
+		t.Skip("requires video components")
 	}
 	var stops atomic.Int32
 	windowClosed := make(chan struct{})
@@ -229,7 +252,7 @@ func testStopShareKeepsSpeech(t *testing.T, server relay.Endpoint) {
 			return nil
 		}
 		s.encode = func(ctx context.Context, o vcodec.Options, frames <-chan *image.RGBA, emit func([]byte)) error {
-			o.Encoder = "libx264"
+			o.Encoder = softwareEncoder()
 			return vcodec.Encode(ctx, o, frames, emit)
 		}
 		s.writeMedia = func(conn *relay.Conn, m message) error {
@@ -432,7 +455,7 @@ func TestComputerPlayoutLifetime(t *testing.T) {
 func TestLiveScreenAndSpeech(t *testing.T) {
 	endpoint := liveEndpoint(t)
 	if !vcodec.Available() {
-		t.Skip("requires FFmpeg")
+		t.Skip("requires video components")
 	}
 	a := start(t, Config{Create: true, Server: endpoint, Name: "A", MicOn: true}, 450, 900, func(s *Session) {
 		s.capture = func(ctx context.Context, _ capture.Source, fps int, emit func(*image.RGBA)) error {
@@ -440,7 +463,7 @@ func TestLiveScreenAndSpeech(t *testing.T) {
 			return ctx.Err()
 		}
 		s.encode = func(ctx context.Context, o vcodec.Options, frames <-chan *image.RGBA, emit func([]byte)) error {
-			o.Encoder = "libx264"
+			o.Encoder = softwareEncoder()
 			return vcodec.Encode(ctx, o, frames, emit)
 		}
 	})

@@ -69,7 +69,7 @@ func TestDirectShowDevice(t *testing.T) {
 
 func software(t *testing.T) context.Context {
 	t.Helper()
-	if !Available() {
+	if Path() == "" {
 		t.Skip("no ffmpeg")
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
@@ -236,7 +236,7 @@ func TestStaticRefresh(t *testing.T) {
 }
 
 func BenchmarkRoundTrip(b *testing.B) {
-	if !Available() {
+	if Path() == "" {
 		b.Skip("no ffmpeg")
 	}
 	for _, size := range []image.Point{{1920, 1080}, {2560, 1440}} {

@@ -37,7 +37,7 @@ GOMEET_AEC_SOURCE=1 ./scripts/build.sh
 安装 Visual Studio 的 C++ 桌面开发工具、Windows SDK 及 MSYS2。在 UCRT64 终端安装下列依赖。回到 PowerShell，在仓库根目录运行 `./scripts/build.cmd`。MSYS2 安装在非默认路径时设置 MSYS2_ROOT。
 
 ```sh
-pacman -S --needed make diffutils nasm curl tar gzip xz mingw-w64-ucrt-x86_64-{gcc,pkgconf,webrtc-audio-processing-1}
+pacman -S --needed make diffutils nasm curl tar gzip xz mingw-w64-ucrt-x86_64-{gcc,pkgconf,abseil-cpp,webrtc-audio-processing-1}
 ```
 
 ### 组件源码和替换
@@ -52,10 +52,12 @@ pacman -S --needed make diffutils nasm curl tar gzip xz mingw-w64-ucrt-x86_64-{g
 
 ### 验证
 
-在 Bash 中运行以下测试，测试程序和库必须在同一目录。首项在清空可执行程序搜索路径后收发合成视频。第二项仅用于具备 VA-API 和 Vulkan 的 Linux 设备，在离屏目标检查实际像素。
+在 Bash 中运行以下测试，测试程序和库必须在同一目录。首项在清空可执行程序搜索路径后收发合成视频。第二项仅用于具备 VA-API 和 Vulkan 的 Linux 设备，在离屏目标检查左右半幅的黑白像素。第三项在无外部程序的回环会议中检查双视频、停止共享后继续语音、丢包补发和关键帧恢复。
 
 ```sh
 go test -c -o dist/codec.test.exe ./internal/vcodec
 GOMEET_CHECK_INSTALL=1 ./dist/codec.test.exe -test.run '^TestInstalledMedia$' -test.v
 GOMEET_TEST_DMABUF=1 ./dist/codec.test.exe -test.run TestNativeDMABUF -test.v
+go test -c -o dist/meeting.test.exe ./internal/meeting
+GOMEET_CHECK_INSTALL=1 ./dist/meeting.test.exe -test.run '^TestPackagedCall$' -test.v
 ```

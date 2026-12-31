@@ -108,7 +108,7 @@ func TestRepairScope(t *testing.T) {
 func testSpeechOutage(t *testing.T, endpoint relay.Endpoint, share bool) {
 	t.Helper()
 	if share && !vcodec.Available() {
-		t.Skip("requires FFmpeg")
+		t.Skip("requires video components")
 	}
 	var armed atomic.Bool
 	var packets, replies atomic.Int32
@@ -120,7 +120,7 @@ func testSpeechOutage(t *testing.T, endpoint relay.Endpoint, share bool) {
 				return ctx.Err()
 			}
 			s.encode = func(ctx context.Context, o vcodec.Options, frames <-chan *image.RGBA, emit func([]byte)) error {
-				o.Encoder = "libx264"
+				o.Encoder = softwareEncoder()
 				return vcodec.Encode(ctx, o, frames, emit)
 			}
 		}

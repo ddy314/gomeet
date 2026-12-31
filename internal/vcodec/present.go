@@ -94,7 +94,9 @@ func autoPresent(key string) bool {
 	return false
 }
 
-func (p *Presenter) Cancel() { p.cancel() }
+func (p *Presenter) Cancel()               { p.cancel() }
+func (p *Presenter) Done() <-chan struct{} { return p.ctx.Done() }
+func (p *Presenter) Direct() bool          { return p.direct.Load() }
 
 // Submit never waits for a decoder. The regular player keeps displaying
 // frames until the renderer confirms a hardware surface at playback start.
@@ -104,7 +106,7 @@ func (p *Presenter) Submit(unit []byte, key bool) bool {
 	}
 	// Watch for a stuck decoder during playback. A static
 	// screen with no arriving frames must not time out the native viewer.
-	if p.direct.Load() {
+	if p.started || p.Direct() {
 		progress := p.progress.Load()
 		now := time.Now()
 		if p.seen != progress || now.Sub(p.lastInput) > time.Second {

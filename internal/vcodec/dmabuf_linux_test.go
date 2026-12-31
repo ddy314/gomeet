@@ -2,6 +2,8 @@ package vcodec
 
 import (
 	"context"
+	"image"
+	"image/draw"
 	"os"
 	"testing"
 	"time"
@@ -17,9 +19,22 @@ func TestNativeDMABUF(t *testing.T) {
 		t.Fatal("native component missing")
 	}
 	t.Logf("supported modifiers %x", gomeetbridge.Modifiers())
-	units := sampleUnits(t, "1280x720", 20)
+	t.Setenv("PATH", t.TempDir())
 	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
 	defer cancel()
+	img := image.NewRGBA(image.Rect(0, 0, 1280, 720))
+	draw.Draw(img, img.Rect, image.Black, image.Point{}, draw.Src)
+	draw.Draw(img, image.Rect(0, 0, 640, 720), image.White, image.Point{}, draw.Src)
+	frames := make(chan *image.RGBA, 8)
+	for range cap(frames) {
+		frames <- img
+	}
+	close(frames)
+	var units [][]byte
+	opt := Options{Width: 1280, Height: 720, FPS: 30, Encoder: "openh264"}
+	if err := Encode(ctx, opt, frames, func(b []byte) { units = append(units, b) }); err != nil || len(units) == 0 {
+		t.Fatalf("native input: %v (%d units)", err, len(units))
+	}
 	surface := make(chan *Surface, 1)
 	p := NewTexturePresenter(ctx, func(s *Surface) bool {
 		s.Hold()
@@ -35,8 +50,8 @@ func TestNativeDMABUF(t *testing.T) {
 	}
 	done := make(chan struct{})
 	go func() { defer close(done); p.Run() }()
-	for i := range 8 {
-		p.Submit(units[i], i == 0)
+	for i, unit := range units {
+		p.Submit(unit, i == 0)
 	}
 	select {
 	case <-done:
@@ -53,14 +68,14 @@ func TestNativeDMABUF(t *testing.T) {
 		}
 		var bright, dark int
 		for i := 0; i+3 < len(pixels); i += 4 {
-			if pixels[i+1] > 150 {
+			if i/4%1280 < 640 && pixels[i+1] > 210 {
 				bright++
 			}
-			if pixels[i+1] < 70 {
+			if i/4%1280 >= 640 && pixels[i+1] < 40 {
 				dark++
 			}
 		}
-		if bright < 1000 || dark < 1000 {
+		if bright < 440000 || dark < 440000 {
 			t.Fatalf("blank draw, bright=%d dark=%d", bright, dark)
 		}
 		t.Logf("verified Vulkan image, bright=%d dark=%d", bright, dark)
