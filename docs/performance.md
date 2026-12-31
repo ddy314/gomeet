@@ -42,8 +42,9 @@
 
 - pprof 在本地回环 1080p 共享中采样，稳态分别观察到 180/180 帧。两次进程运行 4.65 / 4.78 秒，Go CPU 样本为 1.50 / 1.29 CPU 秒。`readAVI` 自身累计分配从约 664.28 MiB 降至 5.95 MiB。这里统计分配总量，不等于峰值内存。合成源每次新建 RGBA 图像，仍占新版采样分配的约 98%。FFmpeg 子进程和 GPU 工作不计入 Go CPU 样本。回环延迟 P95 从 9.84 变为 9.96 ms。
 - 1024 通道 SSM 状态更新和 FiLM 调制使用 AVX2。相同输入的标量实现每次 1296–1326 ns，向量化实现约 205 ns。完整 SSM 每对音频步约 162–169 µs，零堆分配。加速倍数只适用于状态更新，默认 VoiceMask 与实验性 SSM 保持独立。
-- Linux 自动全屏测试使用 RTX 4060 Laptop 和虚拟 Wayland 显示器。两轮各提交 240 个 1080p H.264 单元，按 60 fps 送入，分别在 0.88 和 0.80 秒完成接管。禁用 Vulkan 驱动后，组件分别在 0.14 和 0.15 秒内退出，未接管画面。第 60 帧起每 30 帧抽样，Go 等待队列均为空。没有测量物理屏幕的呈现时间或驱动内部拷贝。
-- Windows 自动探测的解码器使用 [Media Foundation H.264 MFT](https://learn.microsoft.com/en-us/windows/win32/medfound/h-264-video-decoder)、D3D11 视频处理器和 [MyGo 共享纹理](https://github.com/egoist/mygo/blob/v1.0.0-beta.18/ui/video/picture_windows.go)。Go 客户端和 C++ 解码器在 Linux 上完成 x64 交叉编译，待真机验证。MyGo 的 [Linux 播放器](https://github.com/egoist/mygo/blob/v1.0.0-beta.18/ui/video/gst_linux.go) 内部有 DMA-BUF 导入路径，公开的播放器输入与会议实时 H.264 包不同。GoMeet 的 Linux 直接显示目前仅限独立全屏窗口。
+- 现版 Linux 窗口和全屏使用同一条纹理导入路径。Intel iHD 在 1280×720 的离屏测试中导出了 VA-API 表面。MyGo Vulkan 导入后在测试目标读到了明暗两种像素。回读只用于测试，未计入物理屏幕呈现时间。
+- Windows 使用 Media Foundation、D3D11 视频处理器和 [MyGo 共享纹理](https://github.com/egoist/mygo/blob/v1.0.0-beta.18/ui/video/picture_windows.go)。编译通过无法确认具体显卡能打开共享纹理，需在目标机器运行。
+- 上面的历史测量基于旧版管线。当前版本的北京中继对照见[弱网恢复](network-recovery.md)。
 
 ## 复测
 
@@ -62,10 +63,4 @@ go tool pprof -top -alloc_space -nodefraction=0 dist/checks/meeting.test dist/ch
 go tool trace dist/checks/run.trace
 ```
 
-Linux 可选 GPU 测试会打开全屏窗口。
-
-```sh
-./scripts/build-present.sh
-go test -c -o dist/vcodec.test ./internal/vcodec
-GOMEET_PROBE_PRESENT=1 ./dist/vcodec.test -test.v -test.run '^(TestGPUPresenter|TestPresenterWithoutVulkan)$'
-```
+原生编解码和 Linux GPU 离屏测试见[媒体组件验证](media.md#验证)。

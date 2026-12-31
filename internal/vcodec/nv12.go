@@ -96,6 +96,11 @@ func decoderOrder() []string {
 // when its planes are no longer displayed. DecodeVideo keeps the native 4:2:0 layout all the way to the UI. Fall
 // back to the older image encoders for stripped-down FFmpeg builds.
 func DecodeVideo(ctx context.Context, input <-chan []byte, emit func(*NV12), planar func(*image.YCbCr), rgba func(*image.RGBA)) error {
+	if a := nativeMedia(); a != nil {
+		if err := a.decodeVideo(ctx, input, emit); err == nil || ctx.Err() != nil || Path() == "" {
+			return err
+		}
+	}
 	return decodeStream(ctx, input, append(decoderOrder(), "pgmyuv", "pam"), func(mode string, r io.Reader, ready func()) error {
 		switch mode {
 		case "pgmyuv":

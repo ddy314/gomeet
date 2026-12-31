@@ -13,9 +13,9 @@ if not defined VSROOT goto missing
 call "%VSROOT%\Common7\Tools\VsDevCmd.bat" -arch=amd64 -no_logo || exit /b 1
 cd /d "%~dp0.."
 :compile
-cl /nologo /std:c++17 /O2 /EHsc /MT native\texture\main.cpp /Fodist\texture.obj /Fedist\gomeet-texture.exe d3d11.lib mfplat.lib mfuuid.lib ole32.lib dxgi.lib uuid.lib || exit /b 1
-del /q dist\texture.obj
-echo Built dist\gomeet-texture.exe.
+cl /nologo /std:c++17 /O2 /EHsc /LD /MT native\texture\main.cpp /Fodist\texture.obj /Fedist\gomeet-texture.dll d3d11.lib mfplat.lib mfuuid.lib ole32.lib dxgi.lib uuid.lib || exit /b 1
+del /q dist\texture.obj dist\gomeet-texture.lib dist\gomeet-texture.exp
+echo Built dist\gomeet-texture.dll.
 exit /b 0
 :missing
 echo Direct display build requires Visual Studio C++ desktop tools and Windows SDK.

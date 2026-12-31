@@ -44,19 +44,36 @@ func TestIsolatedPipeWire(t *testing.T) {
 	if os.Getenv("GOMEET_TEST_PIPEWIRE") != "1" {
 		t.Skip("set GOMEET_TEST_PIPEWIRE=1 for isolated PipeWire integration")
 	}
-	dir := t.TempDir()
+	// In CGO-disabled builds Setenv may only update Go's environment,
+	// while dlopened PipeWire consults libc. Re-exec with an isolated
+	// environment before loading any native library.
+	dir := os.Getenv("GOMEET_PRIVATE_PW_TEST")
 	pulse := os.Getenv("GOMEET_TEST_PULSE") == "1"
-	t.Setenv("XDG_RUNTIME_DIR", dir)
-	t.Setenv("PIPEWIRE_RUNTIME_DIR", dir)
-	t.Setenv("PIPEWIRE_REMOTE", "pipewire-0")
-	t.Setenv("XDG_CONFIG_HOME", dir)
-	t.Setenv("XDG_STATE_HOME", dir)
-	t.Setenv("XDG_CACHE_HOME", dir)
-	t.Setenv("HOME", dir)
-	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path="+filepath.Join(dir, "no-dbus"))
-	t.Setenv("DBUS_SYSTEM_BUS_ADDRESS", "unix:path="+filepath.Join(dir, "no-system-dbus"))
-	t.Setenv("PULSE_RUNTIME_PATH", dir)
-	t.Setenv("PULSE_SERVER", "unix:"+filepath.Join(dir, "native"))
+	if dir == "" {
+		dir = t.TempDir()
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.CommandContext(t.Context(), exe, "-test.run=^TestIsolatedPipeWire$", "-test.v", "-test.timeout=20s")
+		cmd.Env = append(os.Environ(), "GOMEET_PRIVATE_PW_TEST="+dir,
+			"XDG_RUNTIME_DIR="+dir, "PIPEWIRE_RUNTIME_DIR="+dir, "PIPEWIRE_REMOTE=pipewire-0",
+			"XDG_CONFIG_HOME="+dir, "XDG_STATE_HOME="+dir, "XDG_CACHE_HOME="+dir, "HOME="+dir,
+			"DBUS_SESSION_BUS_ADDRESS=unix:path="+filepath.Join(dir, "no-dbus"),
+			"DBUS_SYSTEM_BUS_ADDRESS=unix:path="+filepath.Join(dir, "no-system-dbus"),
+			"PULSE_RUNTIME_PATH="+dir, "PULSE_SERVER=unix:"+filepath.Join(dir, "native"))
+		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+		if err := cmd.Run(); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	if os.Getenv("PIPEWIRE_RUNTIME_DIR") != dir || os.Getenv("PIPEWIRE_REMOTE") != "pipewire-0" {
+		t.Fatal("expected a private PipeWire runtime")
+	}
+	if os.Getenv("GOMEET_TEST_NATIVE_PIPEWIRE") == "1" && (os.Getenv("GOMEET_MEDIA") == "cli" || loadPipeWire() == nil) {
+		t.Fatal("missing native PipeWire backend")
+	}
 	var modules string
 	if pulse {
 		modules = `

@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ddy314/gomeet/internal/aec"
 	"github.com/ddy314/gomeet/internal/voice"
 	"github.com/egoist/mygo/plugins/audiocapture"
 	"github.com/pion/opus"
@@ -85,7 +86,7 @@ func openMicrophone(backend audiocapture.Backend, id string) (*audiocapture.Reco
 
 // Capture only while unmuted. One encoder feeds the same local track on all
 // connections, and muting drops the capture handle and the encoder state.
-func startMic(parent context.Context, backend audiocapture.Backend, audio Audio, track *webrtc.TrackLocalStaticSample, input *gain) (*microphone, error) {
+func startMic(parent context.Context, backend audiocapture.Backend, audio Audio, track *webrtc.TrackLocalStaticSample, input *gain, reference *aec.Reference) (*microphone, error) {
 	encoder, err := opus.NewEncoder(opus.WithApplication(opus.ApplicationVoIP), opus.WithBitrate(voiceBitrate))
 	if err != nil {
 		return nil, err
@@ -97,7 +98,7 @@ func startMic(parent context.Context, backend audiocapture.Backend, audio Audio,
 	ctx, cancel := context.WithCancel(parent)
 	mic := &microphone{rec: rec, input: input, stop: cancel, done: make(chan error, 1)}
 	mic.configure(audio)
-	go func() { mic.done <- mic.run(ctx, encoder, track); close(mic.done) }()
+	go func() { mic.done <- mic.run(ctx, encoder, track, reference); close(mic.done) }()
 	return mic, nil
 }
 
@@ -162,8 +163,10 @@ func (m *microphone) close() {
 	}
 }
 
-func (m *microphone) run(ctx context.Context, enc *opus.Encoder, track *webrtc.TrackLocalStaticSample) error {
+func (m *microphone) run(ctx context.Context, enc *opus.Encoder, track *webrtc.TrackLocalStaticSample, reference *aec.Reference) error {
 	defer m.closeStream()
+	echo := aec.Open(reference)
+	defer echo.Close()
 	var pcm [frameSize]float32
 	var encoded [1276]byte
 	var rate voiceRate
@@ -189,6 +192,7 @@ func (m *microphone) run(ctx context.Context, enc *opus.Encoder, track *webrtc.T
 			watch.Reset(stall)
 			pos += n
 		}
+		echo.Process(&pcm)
 		m.processInput(&pcm)
 		m.meter.observe(pcm[:])
 		if err := rate.update(enc, pcm[:]); err != nil {

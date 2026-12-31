@@ -123,6 +123,12 @@ func (m videoMessage) current() bool {
 }
 
 type videoQueue struct {
+	// Room goroutine only. Limit requests across viewers/tracks.
+	nextNACK       time.Time
+	nextTail       time.Time
+	retries        chan queuedMedia
+	nextIDR        [2]time.Time
+	nextRepair     time.Time
 	pressure       atomic.Int32
 	bytes          *rate.Limiter
 	pending        chan videoMessage
@@ -140,6 +146,7 @@ func (q *videoQueue) protect(now time.Time) {
 func (q *videoQueue) start(ctx context.Context, send func(message) error, fail func()) {
 	// Two concurrent publishers can each flush twice per peer on the
 	// final RTP packet (the previous full bundle, then its marker).
+	q.retries = make(chan queuedMedia, 6) // one encrypted record, split for QUIC
 	q.pending = make(chan videoMessage, 8+4*(MaxMembers-1))
 	q.space = make(chan struct{}, 2)
 	q.pace = rate.NewLimiter(260, 18)
@@ -217,12 +224,25 @@ func (q *videoQueue) wait(ctx context.Context) bool {
 }
 
 type queuedMedia struct {
+	// A queued video repair must not survive encoder cancellation.
+	videoEnd <-chan struct{}
+	expires  time.Time
 	message
 	micEpoch        uint64
 	soundGeneration uint32 // zero for voice, ICE and other control packets
 }
 
 func (m queuedMedia) current(r *room) bool {
+	if !m.expires.IsZero() {
+		select {
+		case <-m.videoEnd:
+			return false
+		default:
+		}
+		if time.Now().After(m.expires) {
+			return false
+		}
+	}
 	if m.micEpoch != 0 && m.micEpoch != r.micEpoch.Load() {
 		return false
 	}
@@ -294,7 +314,9 @@ func (r *room) packetWriter(ctx context.Context, id string, soundID *atomic.Uint
 // the original 400 messages/second admission limit of the room server.
 func (r *room) rebalance() {
 	count := max(1, len(r.peers))
-	budget := 370 - 50*count
+	// Reserve up to 25 path reports/s across the room and leave the
+	// remaining headroom for ICE, keyframe requests and speech repair.
+	budget := 345 - 50*count
 	batch := 1
 	if count >= 3 {
 		batch = 3

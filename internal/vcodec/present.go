@@ -1,32 +1,60 @@
 package vcodec
 
 import (
-	"bufio"
 	"context"
-	"encoding/binary"
-	"io"
 	"os"
-	"os/exec"
-	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
 
-// Presenter is an optional native decoder. It sees compressed video
-// only, never room credentials or audio. A missing or incompatible helper
-// leaves the in-window decoder in charge.
+// Surface holds one VA-API export on Linux, or a borrowed NT handle on
+// Windows. A Linux renderer retains the mapping through its GPU fence.
+type Surface struct {
+	Width, Height int
+	Handle        uint64
+	DRM           [7]uint64
+	mapping       uintptr
+	release       func(uintptr)
+	refs          atomic.Int32
+}
+
+func (s *Surface) Hold() { s.refs.Add(1) }
+func (s *Surface) Release() {
+	if s != nil && s.mapping != 0 && s.refs.Add(-1) == 0 {
+		s.release(s.mapping)
+	}
+}
+
+type textureAPI struct {
+	open  func() uintptr
+	push  func(uintptr, *byte, uint32, *textureRecord) int32
+	close func(uintptr)
+}
+type textureRecord struct {
+	Handle        uint64
+	Width, Height uint32
+}
+
+var textures = sync.OnceValue(func() *textureAPI {
+	a := new(textureAPI)
+	if !loadBindings("gomeet-texture", map[string]any{"texture_open": &a.open, "texture_push": &a.push, "texture_close": &a.close}) {
+		return nil
+	}
+	return a
+})
+
+// Presenter runs native calls on a dedicated thread, never on the network reader.
 type Presenter struct {
-	path string
-	// A shared-texture decoder writes a fixed-size record per frame.
-	surface func(pid int, handle uint64, width, height int) bool
+	surface func(*Surface) bool
 	ctx     context.Context
 	cancel  context.CancelFunc
 	units   chan []byte
 	queued  atomic.Int64
 	direct  atomic.Bool
-	// Progress is reported by the decoder, independently of pipe writes.
+	// Progress is reported by the decoder, independently of input.
 	progress atomic.Uint64
 	// Owned by the sole RTP reader.
 	started      bool
@@ -35,26 +63,26 @@ type Presenter struct {
 	lastInput    time.Time
 }
 
-func NewPresenter(parent context.Context) *Presenter {
-	if runtime.GOOS != "linux" || !autoPresent("GOMEET_GPU_FULLSCREEN") {
+func NewTexturePresenter(parent context.Context, surface func(*Surface) bool) *Presenter {
+	if parent == nil || parent.Err() != nil || surface == nil || os.Getenv("MYGO_GPU") == "0" || os.Getenv("GOMEET_MEDIA") == "cli" {
 		return nil
 	}
-	return newPresenter(parent, "gomeet-present")
-}
-
-func NewTexturePresenter(parent context.Context, surface func(int, uint64, int, int) bool) *Presenter {
-	if runtime.GOOS != "windows" || !autoPresent("GOMEET_MYGO_D3D11") || os.Getenv("MYGO_GPU") == "0" || surface == nil {
+	switch runtime.GOOS {
+	case "windows":
+		if !autoPresent("GOMEET_MYGO_D3D11") || textures() == nil {
+			return nil
+		}
+	case "linux":
+		if !autoPresent("GOMEET_GPU_FULLSCREEN") || nativeMedia() == nil {
+			return nil
+		}
+	default:
 		return nil
 	}
-	p := newPresenter(parent, "gomeet-texture.exe")
-	if p != nil {
-		p.surface = surface
-	}
-	return p
+	ctx, cancel := context.WithCancel(parent)
+	return &Presenter{surface: surface, ctx: ctx, cancel: cancel, units: make(chan []byte, 12)}
 }
 
-// The helper itself probes the current stream and driver. An explicit
-// FFmpeg decoder selection takes precedence over automatic presentation.
 func autoPresent(key string) bool {
 	switch strings.ToLower(strings.TrimSpace(os.Getenv("GOMEET_VIDEO_DECODER"))) {
 	case "", "auto":
@@ -66,31 +94,15 @@ func autoPresent(key string) bool {
 	return false
 }
 
-func newPresenter(parent context.Context, name string) *Presenter {
-	if parent == nil || parent.Err() != nil {
-		return nil
-	}
-	exe, err := os.Executable()
-	if err != nil {
-		return nil
-	}
-	path, err := exec.LookPath(filepath.Join(filepath.Dir(exe), name))
-	if err != nil {
-		return nil
-	}
-	ctx, cancel := context.WithCancel(parent)
-	return &Presenter{path: path, ctx: ctx, cancel: cancel, units: make(chan []byte, 64)}
-}
-
 func (p *Presenter) Cancel() { p.cancel() }
 
 // Submit never waits for a decoder. The regular player keeps displaying
-// frames until the child confirms a hardware surface at playback start.
+// frames until the renderer confirms a hardware surface at playback start.
 func (p *Presenter) Submit(unit []byte, key bool) bool {
 	if p.ctx.Err() != nil || (!p.started && !key) {
 		return false
 	}
-	// Watch for a stuck decoder even when it still drains stdin. A static
+	// Watch for a stuck decoder during playback. A static
 	// screen with no arriving frames must not time out the native viewer.
 	if p.direct.Load() {
 		progress := p.progress.Load()
@@ -134,110 +146,82 @@ func (p *Presenter) Submit(unit []byte, key bool) bool {
 	}
 }
 
-// Run reports true only on a user exit. Hardware failures and timeouts
-// fall back to the standard fullscreen view.
-func (p *Presenter) Run() bool {
+func (p *Presenter) Run() {
 	defer p.cancel()
-	cmd := exec.CommandContext(p.ctx, p.path)
-	hideWindow(cmd)
-	if os.Getenv("GOMEET_PROBE_PRESENT") == "1" {
-		cmd.Stderr = os.Stderr
-	}
-	in, err := cmd.StdinPipe()
-	if err != nil {
-		return false
-	}
-	defer in.Close()
-	out, err := cmd.StdoutPipe()
-	if err != nil {
-		return false
-	}
-	defer out.Close()
-	if cmd.Start() != nil {
-		return false
-	}
-	deadline := time.AfterFunc(5*time.Second, p.cancel)
-	defer deadline.Stop()
-	go p.feed(in)
-	var userExit bool
-	if p.surface != nil {
-		p.readSurfaces(out, deadline, cmd.Process.Pid)
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	var handle uintptr
+	var mf *textureAPI
+	var va *mediaAPI
+	if runtime.GOOS == "windows" {
+		mf = textures()
+		handle = mf.open()
+		if handle == 0 {
+			return
+		}
+		defer mf.close(handle)
 	} else {
-		userExit = p.readStatus(out, deadline)
-	}
-	userExit = userExit && p.ctx.Err() == nil
-	p.cancel()
-	_ = cmd.Wait()
-	return userExit
-}
-
-// Reject invalid, truncated or unimportable textures before switching.
-func (p *Presenter) readSurfaces(out io.Reader, deadline *time.Timer, pid int) {
-	var record [16]byte
-	for {
-		if _, err := io.ReadFull(out, record[:]); err != nil {
+		va = nativeMedia()
+		handle = va.decoder(2)
+		if handle == 0 {
 			return
 		}
-		handle := binary.LittleEndian.Uint64(record[:])
-		w, h := int(binary.LittleEndian.Uint32(record[8:])), int(binary.LittleEndian.Uint32(record[12:]))
-		if w < 2 || h < 2 || w > maxWidth || h > maxHeight || handle == 0 || !p.surface(pid, handle, w, h) {
-			return
-		}
-		if !p.direct.Load() {
-			if !deadline.Stop() {
-				return
-			}
-			p.direct.Store(true)
-		}
-		p.progress.Add(1)
+		defer va.close(handle)
 	}
-}
-
-// A clean process exit can also mean an unavailable video output. Only
-// an explicit action in the native window dismisses GoMeet fullscreen.
-func (p *Presenter) readStatus(out io.Reader, deadline *time.Timer) bool {
-	scan := bufio.NewScanner(out)
-	scan.Buffer(make([]byte, 64), 64)
-	for scan.Scan() {
-		switch scan.Text() {
-		case "ready vulkan", "ready vaapi", "ready nvdec":
-			if p.direct.Load() || !deadline.Stop() {
-				return false
-			}
-			p.direct.Store(true)
-		case "frame":
-			if !p.direct.Load() {
-				return false
-			}
-			p.progress.Add(1)
-		case "leave":
-			return true
-		default:
-			return false
-		}
-	}
-	return false
-}
-
-func (p *Presenter) feed(w io.WriteCloser) {
-	defer w.Close()
-	aud := []byte{0, 0, 0, 1, 9, 0xf0}
 	for {
 		select {
 		case <-p.ctx.Done():
 			return
-		case b := <-p.units:
-			p.queued.Add(-int64(len(b)))
-			prefix := aud
-			if p.surface != nil {
-				prefix = binary.LittleEndian.AppendUint32(aud[:0], uint32(len(b)))
-			}
-			if _, err := w.Write(prefix); err != nil {
+		case unit := <-p.units:
+			p.queued.Add(-int64(len(unit)))
+			if len(unit) == 0 || len(unit) > maxUnit {
 				return
 			}
-			if _, err := w.Write(b); err != nil {
+			s := new(Surface)
+			if mf != nil {
+				var rec textureRecord
+				n := mf.push(handle, &unit[0], uint32(len(unit)), &rec)
+				if n < 0 {
+					return
+				}
+				if n == 0 {
+					continue
+				}
+				if rec.Handle == 0 {
+					return
+				}
+				s.Handle, s.Width, s.Height = rec.Handle, int(rec.Width), int(rec.Height)
+			} else {
+				var size [2]int32
+				n := va.decode(handle, &unit[0], int32(len(unit)), &size[0])
+				if n < 0 {
+					return
+				}
+				if n == 0 {
+					continue
+				}
+				s.Width, s.Height = int(size[0]), int(size[1])
+				s.mapping = va.export(handle, &s.DRM[0])
+				if s.mapping == 0 {
+					return
+				}
+				s.release = va.unmap
+				s.refs.Store(1)
+			}
+			ok := p.publish(s)
+			s.Release()
+			if !ok {
 				return
 			}
 		}
 	}
+}
+
+func (p *Presenter) publish(s *Surface) bool {
+	if s.Width < 2 || s.Height < 2 || s.Width > maxWidth || s.Height > maxHeight || p.ctx.Err() != nil || !p.surface(s) {
+		return false
+	}
+	p.progress.Add(1)
+	p.direct.Store(true)
+	return true
 }

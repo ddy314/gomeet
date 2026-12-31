@@ -10,12 +10,15 @@ import (
 
 const (
 	pathFeedback = "\xf9GF3"
-	reportPeriod = 480 * time.Millisecond
+	reportPeriod = 80 * time.Millisecond
 )
 
 // Only the room loop mutates receive statistics. The decoder reads the
 // cushion independently, and the packet writer sees negotiated capability.
 type mediaPath struct {
+	repair               atomic.Bool
+	cache                [2]videoHistory
+	reportInterval       time.Duration
 	enabled              atomic.Bool
 	cushion              atomic.Int32
 	rx                   [2]videoWindow
@@ -122,7 +125,7 @@ func (l *mediaPath) report(now time.Time) []byte {
 	if now.Before(l.nextReport) || l.packets+l.video+l.missing == 0 {
 		return nil
 	}
-	l.nextReport = now.Add(reportPeriod)
+	l.nextReport = now.Add(max(reportPeriod, l.reportInterval))
 	l.serial++
 	b := binary.BigEndian.AppendUint32([]byte(pathFeedback), l.serial)
 	for _, n := range []int{l.packets, l.lost, l.burst, int(l.jitter.Milliseconds()), l.video, l.missing, l.late} {
@@ -138,7 +141,7 @@ func (r *room) consumeReport(p *peer, b []byte, now time.Time) {
 	}
 	l := &p.net
 	seq := binary.BigEndian.Uint32(b[4:])
-	if int32(seq-l.ack) <= 0 || now.Sub(l.lastFeedback) < 100*time.Millisecond {
+	if int32(seq-l.ack) <= 0 || now.Sub(l.lastFeedback) < reportPeriod/2 {
 		return
 	}
 	l.ack, l.lastFeedback = seq, now
@@ -147,12 +150,16 @@ func (r *room) consumeReport(p *peer, b []byte, now time.Time) {
 	if burst >= 2 || lost >= 2 || jitter >= 12 {
 		p.voice.tx.protect(max(2, burst), now)
 	}
-	if missing > 0 {
+	// These counters measure missing originals *before* FEC. Repeated
+	// pairs can be fully recovered without sacrificing screen quality.
+	// Larger bursts, queueing and actual audio retries protect speech.
+	voicePressure := burst >= 3 || lost >= 3 || received >= 2 && jitter >= 16
+	if voicePressure || missing >= 2 {
 		r.vq.protect(now)
 	}
 	// Do not restart an encoder for a single isolated loss. Require
 	// persistent queueing, video loss or substantial microphone trouble.
-	if late >= 3 && late*4 >= video || missing >= 2 || received >= 6 && (lost*10 >= received+lost || jitter >= 16) {
+	if late >= 2 && late*4 >= video || missing >= 1 || voicePressure {
 		r.control.remote = true
 	}
 }
@@ -166,14 +173,17 @@ type congestion struct {
 // Reduce sharply on sustained pressure. A stable interval is required for
 // each recovery step since changing the active encoder costs a keyframe.
 func (c *congestion) sample(now time.Time, pressured bool) bool {
+	// Mixed-version feedback intervals range from 80 to 480 ms. A tick
+	// without a report is not evidence of recovery on slower paths.
+	if now.Sub(c.lastBad) > 600*time.Millisecond {
+		c.stress = 0
+	}
 	if pressured {
 		c.stress++
 		c.lastBad = now
-	} else {
-		c.stress = max(0, c.stress-1)
 	}
 	old := c.level
-	if pressured && c.stress >= 2 && now.Sub(c.changed) > 3500*time.Millisecond {
+	if pressured && c.stress >= 2 && now.Sub(c.changed) >= 800*time.Millisecond {
 		c.level = min(3, c.level+1)
 	} else if !pressured && c.level > 0 && now.Sub(c.lastBad) >= 15*time.Second && now.Sub(c.changed) >= 15*time.Second {
 		c.level--
@@ -188,8 +198,16 @@ func (c *congestion) sample(now time.Time, pressured bool) bool {
 
 func (r *room) checkPaths(now time.Time) {
 	for _, p := range r.peers {
+		if p.net.repair.Load() {
+			r.requestVideoRepair(p, now)
+		}
 		if !p.net.enabled.Load() {
 			continue
+		}
+		p.net.reportInterval = time.Duration(len(r.peers)) * 40 * time.Millisecond
+		if !p.net.repair.Load() {
+			// Avoid changing feedback semantics for legacy senders.
+			p.net.reportInterval = 480 * time.Millisecond
 		}
 		for i := range p.net.rx {
 			p.net.rx[i].drain(now, &p.net, p.link.deliver)
@@ -211,7 +229,7 @@ func (r *room) checkPaths(now time.Time) {
 	// Many bundles queued over 85 ms in one interval indicate serious
 	// saturation. Skip a costly intermediate encoder/decoder restart.
 	if c.sample(now, c.remote || blocked >= 3) {
-		if c.level == 1 && blocked >= 12 {
+		if c.level == 1 && blocked >= 3 {
 			c.level = 2
 		}
 		r.rebalance()

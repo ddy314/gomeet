@@ -5,6 +5,7 @@ go 1.27.3
 require (
 	github.com/ebitengine/purego v0.11.1
 	github.com/egoist/mygo v1.0.0-beta.18
+	github.com/egoist/mygo/gomeetbridge v0.0.0
 	github.com/godbus/dbus/v5 v5.2.2
 	github.com/intermernet/gominiaudio v0.0.5
 	github.com/pion/ice/v4 v4.4.11
@@ -39,3 +40,5 @@ require (
 	golang.org/x/net v0.64.0 // indirect
 	golang.org/x/text v0.44.0 // indirect
 )
+
+replace github.com/egoist/mygo/gomeetbridge => ./native/mygobridge

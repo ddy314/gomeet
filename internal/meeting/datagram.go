@@ -2,6 +2,7 @@ package meeting
 
 import (
 	"encoding/binary"
+	"sync/atomic"
 	"time"
 
 	"github.com/ddy314/gomeet/internal/relay"
@@ -42,6 +43,9 @@ func (q *videoQueue) transmit(m videoMessage, send func(message) error) error {
 	binary.BigEndian.PutUint32(h[8:], uint32(m.created.Sub(videoEpoch).Milliseconds()))
 	binary.BigEndian.PutUint16(h[12:], uint16(size))
 	h[14] = byte(m.kind)
+	if l.repair.Load() {
+		l.cache[m.kind].save(id, m, now)
+	}
 	wire := m.message
 	if !m.fast || count > 3 || now.UnixMilli() < q.protectedUntil.Load() || len(q.pending) > 2 || count > 1 && (q.pace.Tokens() < float64(count+3) || !q.pace.AllowN(now, count)) {
 		h[15] = streamShard
@@ -89,9 +93,12 @@ type videoSlot struct {
 	complete bool
 }
 type videoWindow struct {
-	next  uint32
-	gap   time.Time
-	slots [windowSize]videoSlot
+	needIDR     atomic.Bool // also written by the RTP reader
+	nextRequest time.Time
+	requested   bool
+	next        uint32
+	gap         time.Time
+	slots       [windowSize]videoSlot
 }
 
 func (l *mediaPath) receiveVideo(b []byte, now time.Time, deliver func([]byte)) {
@@ -112,7 +119,7 @@ func (l *mediaPath) receiveVideo(b []byte, now time.Time, deliver func([]byte)) 
 			return
 		}
 	} else {
-		if count > 3 || index > count || (index == count && count == 1) {
+		if count > 3 && (!l.repair.Load() || index == count) || index > count || (index == count && count == 1) {
 			return
 		}
 		size := shardBytes
@@ -124,6 +131,11 @@ func (l *mediaPath) receiveVideo(b []byte, now time.Time, deliver func([]byte)) 
 		}
 	}
 	w := &l.rx[kind]
+	// Expire before inserting this record. A delayed stream read must not
+	// resurrect a hole between two room ticks.
+	if !w.gap.IsZero() && now.Sub(w.gap) >= reorderLimit {
+		w.drain(now, l, deliver)
+	}
 	delta := int32(serial - w.next)
 	if delta < 0 {
 		return
@@ -134,6 +146,8 @@ func (l *mediaPath) receiveVideo(b []byte, now time.Time, deliver func([]byte)) 
 		w.next = serial
 		w.gap = time.Time{}
 		l.missing += windowSize
+		w.needIDR.Store(true)
+		w.requested = false
 	}
 	s := &w.slots[serial%windowSize]
 	if s.complete || s.data != nil && len(s.data) != n {
@@ -199,15 +213,21 @@ func (w *videoWindow) drain(now time.Time, l *mediaPath, deliver func([]byte)) {
 					w.gap = at
 				}
 			}
-			if w.gap.IsZero() || now.Sub(w.gap) < reorderLimit {
+			limit := reorderLimit
+			if w.requested {
+				limit = retryWindow
+			}
+			if w.gap.IsZero() || now.Sub(w.gap) < limit {
 				return
 			}
 			l.missing++
+			w.needIDR.Store(true)
 		} else if string(s.data[:4]) == bundleHeader {
 			deliver(s.data)
 		}
 		*s = videoSlot{}
 		w.next++
+		w.requested = false
 	}
 	w.gap = time.Time{}
 }

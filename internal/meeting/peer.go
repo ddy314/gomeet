@@ -19,6 +19,7 @@ var voiceCodec = webrtc.RTPCodecCapability{
 }
 
 type signal struct {
+	VideoRepair bool                       `json:"videoRepair4,omitempty"`
 	Adaptive    bool                       `json:"adaptive3,omitempty"`
 	VoiceRepair bool                       `json:"voiceRepair,omitempty"`
 	VideoSync   bool                       `json:"videoSync,omitempty"`
@@ -113,9 +114,9 @@ func (r *room) add(m Member, offerer bool) error {
 		if t.Codec().MimeType == webrtc.MimeTypeH264 {
 			switch t.ID() {
 			case "screen":
-				readVideo(t, &p.video[screen])
+				readVideo(t, &p.video[screen], &p.net.rx[screen].needIDR)
 			case "camera":
-				readVideo(t, &p.video[camera])
+				readVideo(t, &p.video[camera], &p.net.rx[camera].needIDR)
 			}
 			return
 		}
@@ -184,7 +185,7 @@ func (r *room) describe(p *peer, desc webrtc.SessionDescription) error {
 	if err := p.pc.SetLocalDescription(desc); err != nil {
 		return err
 	}
-	return r.send(toPeer(p.ID, signal{Description: &desc, Video: r.videoStatus(), VoiceRepair: true, VideoSync: true, Adaptive: true}))
+	return r.send(toPeer(p.ID, signal{Description: &desc, Video: r.videoStatus(), VoiceRepair: true, VideoSync: true, Adaptive: true, VideoRepair: true}))
 }
 
 func (r *room) negotiate(p *peer, data json.RawMessage) error {
@@ -213,6 +214,7 @@ func (r *room) negotiate(p *peer, data json.RawMessage) error {
 		return errors.New("意外的会话描述")
 	}
 	p.voice.enabled.Store(s.VoiceRepair)
+	p.net.repair.Store(s.VideoRepair)
 	p.net.enabled.Store(s.Adaptive && s.VoiceRepair && !p.ordered)
 	if p.net.enabled.Load() {
 		p.voice.tx.protect(2, time.Now())

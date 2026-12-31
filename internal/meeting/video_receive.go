@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"image"
-	"runtime"
 	"sync/atomic"
 
 	"github.com/ddy314/gomeet/internal/vcodec"
@@ -97,7 +96,7 @@ func keyUnit(unit []byte) bool {
 }
 
 // AttachTexture runs one native player per visible camera or screen.
-func (p *Picture) AttachTexture(surface func(int, uint64, int, int) bool, ended func()) func() {
+func (p *Picture) AttachTexture(surface func(*vcodec.Surface) bool, ended func()) func() {
 	helper := vcodec.NewTexturePresenter(p.ctx, surface)
 	if helper == nil {
 		return nil
@@ -113,32 +112,6 @@ func (p *Picture) AttachTexture(surface func(int, uint64, int, int) bool, ended 
 		}
 	}()
 	return func() { p.presenter.CompareAndSwap(helper, nil); helper.Cancel() }
-}
-
-func (p *Picture) StartFullscreen(leave func()) {
-	helper := vcodec.NewPresenter(p.ctx)
-	if helper == nil {
-		return
-	}
-	if !p.presenter.CompareAndSwap(nil, helper) {
-		helper.Cancel()
-		return
-	}
-	go func() {
-		userExit := helper.Run()
-		if p.presenter.CompareAndSwap(helper, nil) && userExit {
-			leave()
-		}
-	}()
-}
-
-func (p *Picture) StopFullscreen() {
-	if runtime.GOOS != "linux" {
-		return
-	}
-	if h := p.presenter.Swap(nil); h != nil {
-		h.Cancel()
-	}
 }
 
 func (p *Picture) push(unit []byte) {
@@ -251,7 +224,7 @@ func (a *accessUnit) add(packet *rtp.Packet) ([]byte, bool) {
 	return data, false
 }
 
-func readVideo(t *webrtc.TrackRemote, dest *atomic.Pointer[Picture]) {
+func readVideo(t *webrtc.TrackRemote, dest *atomic.Pointer[Picture], needIDR *atomic.Bool) {
 	var a accessUnit
 	var previous *Picture
 	var next uint16
@@ -285,6 +258,12 @@ func readVideo(t *webrtc.TrackRemote, dest *atomic.Pointer[Picture]) {
 		}
 		if len(data) > 0 {
 			pic.push(data)
+		}
+		// Also catch RTP losses after relay delivery (link queue, SRTP or
+		// local decode backpressure). A good IDR clears a pending request.
+		if bad || len(data) > 0 {
+			// A failed direct surface also needs an IDR for its fallback.
+			needIDR.Store(pic.needKey || pic.resumeKey && pic.presenter.Load() == nil)
 		}
 	}
 }

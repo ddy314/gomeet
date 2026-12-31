@@ -9,42 +9,85 @@ permissions:
   contents: read
 
 jobs:
-  desktop:
+  media:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        target: [Linux, Windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install media build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y nasm libva-dev libdrm-dev
+          if [[ "${{ matrix.target }}" == Windows ]]; then
+            sudo apt-get install -y g++-mingw-w64-x86-64-posix
+          fi
+      - name: Compile H.264 engine
+        run: ./scripts/build-media.sh ${{ matrix.target == 'Windows' && '--windows' || '' }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: codec-${{ matrix.target }}
+          path: dist/
+          retention-days: 1
+          if-no-files-found: error
+
+  desktop:
+    needs: media
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - run: mkdir dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: codec-${{ runner.os }}
+          path: dist/
       - run: go vet ./...
-      - run: go test -timeout 90s ./...
-      - name: Build Windows client and check D3D11 helper
+      - run: go test -timeout 120s ./...
+      - uses: msys2/setup-msys2@v2
+        if: runner.os == 'Windows'
+        with:
+          msystem: UCRT64
+          install: mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-pkgconf mingw-w64-ucrt-x86_64-webrtc-audio-processing-1
+      - name: Build Windows audio processor
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: ./scripts/build-aec.sh
+      - name: Build Windows client, Media Foundation and DXGI
         if: runner.os == 'Windows'
         run: |
+          $env:GOMEET_PREBUILT = "1"
           .\scripts\build.cmd
-          if ($LASTEXITCODE -ne 0 -or !(Test-Path dist\gomeet-texture.exe)) { throw "Windows build incomplete" }
-      - name: Build Linux client and check GPU viewer
+          if ($LASTEXITCODE -ne 0) { throw "Windows build failed" }
+          foreach ($part in "media","aec","texture","camera","dxgi") {
+            if (!(Test-Path "dist\gomeet-$part.dll")) { throw "Missing $part" }
+          }
+      - name: Build Linux client, PipeWire, V4L2 and AEC3
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y libmpv-dev
-          ./scripts/build.sh
-          test -x dist/gomeet-present
+          sudo apt-get install -y libabsl-dev meson ninja-build pkg-config g++ libpipewire-0.3-dev libgstreamer-plugins-base1.0-dev libgstreamer1.0-dev
+          GOMEET_AEC_SOURCE=1 ./scripts/build-aec.sh
+          ./scripts/build-pipewire.sh
+          GOMEET_PREBUILT=1 ./scripts/build.sh
           rm dist/GoMeet.exe
-      - name: Check automatic viewer discovery
+      - name: Test packaged media without a CLI
         shell: bash
-        env:
-          GOMEET_CHECK_INSTALL: "1"
         run: |
-          go test -c -o dist/viewer-test.exe ./internal/vcodec
-          ./dist/viewer-test.exe -test.run '^TestInstalledPresenter$'
-          rm dist/viewer-test.exe
+          go test -c -o dist/codec.test.exe ./internal/vcodec
+          GOMEET_CHECK_INSTALL=1 ./dist/codec.test.exe -test.v -test.run '^TestInstalledMedia$'
+          go test -c -o dist/aec.test.exe ./internal/aec
+          GOMEET_TEST_AEC=1 ./dist/aec.test.exe -test.v
+          rm dist/{codec,aec}.test.exe
       - uses: actions/upload-artifact@v4
         with:
           name: GoMeet-${{ runner.os }}-x64
@@ -53,18 +96,16 @@ jobs:
 
   relay:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - run: go test -race -timeout 120s ./...
+      - run: go test -race -timeout 150s ./...
       - run: CGO_ENABLED=0 go build -trimpath -o gomeet-server ./cmd/gomeet-server
-      - name: Build both generic desktop clients
-        run: ./scripts/build.sh
-      - name: Test video with synthetic frames
+      - name: Test the compatibility path
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y ffmpeg
-          go test -count=1 -timeout 120s ./internal/vcodec ./internal/meeting
+          go test -count=1 -timeout 150s ./internal/vcodec ./internal/meeting

@@ -15,6 +15,7 @@ import (
 
 	"github.com/ddy314/gomeet/internal/capture"
 	"github.com/ddy314/gomeet/internal/relay"
+	"github.com/ddy314/gomeet/internal/relaytest"
 	"github.com/ddy314/gomeet/internal/vcodec"
 )
 
@@ -25,7 +26,17 @@ func TestLiveNetworkTrace(t *testing.T) {
 	if os.Getenv("GOMEET_NETWORK_TRACE") != "1" {
 		t.Skip("opt-in relay test")
 	}
-	server := liveEndpoint(t)
+	testNetworkTrace(t, liveEndpoint(t))
+}
+
+func TestLocalNetworkTrace(t *testing.T) {
+	if os.Getenv("GOMEET_NETWORK_TRACE") != "1" {
+		t.Skip("opt-in local trace")
+	}
+	testNetworkTrace(t, relaytest.Start(t))
+}
+
+func testNetworkTrace(t *testing.T, server relay.Endpoint) {
 	for _, limited := range []bool{false, true} {
 		name := "loss"
 		if limited {

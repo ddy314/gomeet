@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ddy314/gomeet/internal/aec"
 	"github.com/ddy314/gomeet/internal/voice"
 	"github.com/egoist/mygo/plugins/audiocapture"
 	ma "github.com/intermernet/gominiaudio"
@@ -212,6 +213,7 @@ func (s *captureStream) Close() error {
 // All remote voices share one output. Decoders keep consuming packets while
 // audio is off, so turning it back on never replays the missed conversation.
 type mixer struct {
+	echo           aec.Reference
 	voices, shared gain
 	output         gain
 	wake           chan struct{}
@@ -311,9 +313,11 @@ func (m *mixer) render(_ *ma.Device, out, _ []byte, _ uint32) {
 			// boosted channel must not compress the other channel.
 			mixed := (v*voices + sound[i]*shared) * volume
 			boosted := volume > 1 || boostVoice && v != 0 || boostSound && sound[i] != 0
-			binary.LittleEndian.PutUint32(out, math.Float32bits(limitSample(mixed, boosted)))
+			buf[i] = limitSample(mixed, boosted)
+			binary.LittleEndian.PutUint32(out, math.Float32bits(buf[i]))
 			out = out[4:]
 		}
+		m.echo.Render(buf[:n])
 	}
 }
 
@@ -325,7 +329,7 @@ func (m *mixer) startOutput(id string) {
 		open = openDevice
 	}
 	quit, done := make(chan struct{}), make(chan struct{})
-	m.stop = func() { close(quit) }
+	m.stop = func() { close(quit); m.echo.Reset() }
 	m.deviceDone = done
 	m.started = time.Now()
 	m.lastRender.Store(0)

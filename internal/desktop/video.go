@@ -268,35 +268,15 @@ func (a *app) withScreen(room func(*screenView)) {
 		}
 		full := ui.NewSignal(false)
 		screen := &screenView{video: newPlayer(pic), focus: ui.NewSignal(false)}
-		view := ui.Current()
-		var generation int
-		stop := func() {
-			generation++
-			pic.StopFullscreen()
-		}
-		ui.OnCleanup(stop)
 		screen.toggle = func() {
 			on := !full.Peek()
 			full.Set(on)
-			if on {
-				generation++
-				current := generation
-				pic.StartFullscreen(func() {
-					view.Post(func() {
-						if current == generation && full.Peek() {
-							screen.toggle()
-						}
-					})
-				})
-			} else {
-				stop()
-			}
 			if a.window != nil {
 				a.window.SetFullScreen(on)
 			}
 		}
 		if a.window != nil {
-			off := a.window.OnLeaveFullScreen(func() { stop(); full.Set(false) })
+			off := a.window.OnLeaveFullScreen(func() { full.Set(false) })
 			ui.OnCleanup(func() {
 				off()
 				if full.Peek() {
@@ -427,7 +407,7 @@ func newPlayer(pic videoSource) *player {
 	var wake func()
 	loop = ui.OnFrame(func(f ui.Frame) bool {
 		if pic.Failed() && (p.texture == nil || p.texture.Peek() == nil) {
-			p.waiting.Set("无法解码，请检查 FFmpeg")
+			p.waiting.Set("无法解码，请检查视频组件")
 			return false
 		}
 		if update() {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"image"
 	"io"
+	"os"
 	"runtime"
 	"time"
 )
@@ -19,6 +20,15 @@ func EncodeDesktop(ctx context.Context, o Options, outputIndex int, size image.P
 	}
 	if runtime.GOOS != "windows" || o.Camera || outputIndex < 0 || size.X < 2 || size.Y < 2 {
 		return errors.New("invalid DXGI desktop source")
+	}
+	if os.Getenv("GOMEET_MEDIA") != "cli" && (o.Encoder == "auto" || o.Encoder == "h264_nvenc") {
+		if err := encodeDXGI(ctx, o, outputIndex, size, emit); err == nil || ctx.Err() != nil {
+			return err
+		}
+	}
+	if nativeMedia() != nil && o.Encoder == "auto" {
+		// Keep capture inside the client via Windows Graphics Capture.
+		return errors.New("use native Windows capture")
 	}
 	path := Path()
 	if path == "" {

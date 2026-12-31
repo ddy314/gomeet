@@ -1,4 +1,4 @@
-// Package vcodec connects GoMeet video frames to a local FFmpeg subprocess.
+// Package vcodec encodes and decodes H.264 with an optional CLI compatibility path.
 package vcodec
 
 import (

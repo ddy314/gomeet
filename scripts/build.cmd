@@ -9,7 +9,17 @@ if not exist dist mkdir dist
 set CGO_ENABLED=0
 set GOARCH=amd64
 go build -trimpath -ldflags "-s -w -H windowsgui" -o dist\GoMeet.exe . || exit /b 1
-call scripts\build-texture.cmd || echo Skipping D3D11 helper build. FFmpeg playback is available.
-echo Built dist\GoMeet.exe. Keep client.json next to GoMeet.exe.
-if not exist dist\ffmpeg.exe where ffmpeg.exe >nul 2>&1 || echo For video install FFmpeg: winget install Gyan.FFmpeg
+call scripts\build-texture.cmd || echo D3D11 texture import unavailable.
+call scripts\build-camera.cmd || echo Media Foundation camera unavailable.
+call scripts\build-dxgi.cmd || echo Native DXGI unavailable.
+if "%GOMEET_PREBUILT%"=="1" goto done
+call scripts\build-aec.cmd || echo Could not build AEC3. See docs/aec.md
+if not defined MSYS2_ROOT set "MSYS2_ROOT=C:\msys64"
+if not exist "%MSYS2_ROOT%\usr\bin\bash.exe" goto done
+set "MSYSTEM=UCRT64"
+set "CHERE_INVOKING=1"
+"%MSYS2_ROOT%\usr\bin\bash.exe" -lc "./scripts/build-media.sh" || echo Could not build H.264 engine.
+:done
+if not exist dist\gomeet-media.dll echo Native media library missing. See docs/media.md for setup.
+echo Built dist\GoMeet.exe. Keep client.json and the DLLs next to GoMeet.exe.
 exit /b 0

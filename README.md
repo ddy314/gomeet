@@ -4,35 +4,24 @@ GoMeet 是面向 Windows 11 和 Linux 的小型会议应用。最多 6 人可以
 
 ![GoMeet 首页](docs/home.png)
 
-## 从源码运行
+## 下载运行
 
-向服务器管理员私下索取 **`client.json`**。它含有服务器地址、证书和访问密钥。请只发给可信的参会人，勿上传到公开仓库。编译程序时无需提供它。
+1. 在 [GitHub Actions](https://github.com/ddy314/gomeet/actions/workflows/check.yml) 打开最近一次成功的 main 构建。从 Artifacts 下载 **GoMeet-Windows-x64** 或 **GoMeet-Linux-x64**，完整解压。以 `codec-` 开头的包只包含编解码组件。
+2. 向服务器管理员私下索取 **`client.json`**，放在主程序旁。它含有服务器地址、证书和访问密钥。只发给可信的参会人，勿上传到公开仓库。
+3. Windows 11 双击 **GoMeet.exe**。Linux 在解压目录中运行 `chmod +x gomeet && ./gomeet`。Linux 需要 GTK 4、中文字体、PulseAudio 或 PipeWire-Pulse，Wayland 共享需要 PipeWire 和桌面门户。
 
-### Windows 11 x64
+完整包自带 H.264 编解码组件，无需另外安装 FFmpeg 命令行或编译器。更新时先退出程序，保留自己的配置，成套更新主程序及同目录的库。
 
-安装 [Git](https://git-scm.com/downloads)、[Go](https://go.dev/dl/)（版本见 [go.mod](go.mod)）和带 libx264 的 [FFmpeg](https://ffmpeg.org/download.html)。在 PowerShell 中运行以下命令。
+### 从源码构建
 
-```powershell
-git clone https://github.com/ddy314/gomeet.git
-cd gomeet
-.\scripts\build.cmd
-```
-
-把收到的 `client.json` 放入 `dist`，双击同目录下的 **`GoMeet.exe`**。视频收发需要在 PATH 中能找到 `ffmpeg.exe`，也可以把它放在程序旁边。只用语音可以省略 FFmpeg。
-
-以后退出 GoMeet，在仓库目录运行 `git pull --ff-only`，再运行 `.\scripts\build.cmd`。更新会保留配置。已安装 Visual Studio 的 C++ 桌面开发工具和 Windows SDK 时，脚本还会生成 GPU 直接显示组件。
-
-### Linux x64
-
-安装 Git、Go、GTK 4、中文字体、PulseAudio 或带 PulseAudio 兼容服务的 PipeWire。视频收发需要带 libx264 的 FFmpeg。Wayland 共享需要 PipeWire 和桌面环境对应的 xdg-desktop-portal 后端。共享电脑音频还需要 `pw-record`、`pw-dump` 和 `pw-link`。
+安装 Git、[Go](https://go.dev/dl/)（版本见 [go.mod](go.mod)），按[媒体构建指南](docs/media.md)准备平台开发包。
 
 ```sh
 git clone https://github.com/ddy314/gomeet.git
 cd gomeet
-./scripts/build.sh
 ```
 
-脚本同时生成 Linux 和 Windows 客户端。安装 C++17 编译器、pkg-config 和 libmpv 开发包后，脚本还会生成 Linux 的 GPU 全屏组件。把 `client.json` 放在 `dist/gomeet` 旁边，运行 `./dist/gomeet`。开发时可指定其他路径，例如 `GOMEET_PROFILE=/path/to/client.json go run .`。
+Windows 在 PowerShell 中运行 `./scripts/build.cmd`，Linux 运行 `GOMEET_AEC_SOURCE=1 ./scripts/build.sh`。产物在 `dist` 中。以后可在仓库中运行 `git pull --ff-only`，再执行相应构建命令。配置独立保存，开发时也可通过 `GOMEET_PROFILE` 指定路径。
 
 ## 开始通话
 
@@ -49,12 +38,12 @@ cd gomeet
 
 ## 摄像头与屏幕共享
 
-- 点击摄像头图标 使用摄像头。Windows 使用首个 DirectShow 视频设备，Linux 默认打开 `/dev/video0`。
+- 点击摄像头图标打开摄像头。Windows 优先使用 Media Foundation，Linux 默认打开 `/dev/video0`。
 - 点击带向上箭头的屏幕图标，选整个屏幕或窗口和画质，再点 **开始共享**。Linux 会弹出系统选择器。
-- 点击停止图标 或关闭被共享的窗口，会议号、麦克风和摄像头保持不变。观看者退出共享全屏，回到原会议。双方都更新后，即使服务器仍是旧版，客户端也会确认共享状态，并在通知丢失时重发。
+- 点击停止图标或关闭被共享的窗口，会议号、麦克风和摄像头保持不变。观看者退出共享全屏，回到原会议。双方都更新后，即使服务器仍是旧版，客户端也会确认共享状态，并在通知丢失时重发。
 - 看共享时，点 **全屏**、双击画面或按 **F11**。全屏只显示共享画面。向上滚动放大，向下滚动缩小。内置播放器支持以鼠标位置为中心放大至 300%，也可以拖动和捏合。按 **Ctrl+0** 让画面适应窗口，按 **Esc** 退出全屏。只想收起成员列表时使用全屏按钮旁的专注模式。
 - **共享电脑音频** 每次默认关闭。打开后，即使只分享一个窗口，其他应用的播放声和通知也可能被听见。GoMeet 排除自己的通话声音，麦克风由静音键单独控制。只想让对方听视频时，保持麦克风静音即可。
-- 共享中可在顶部单独开关电脑音频。停止共享或停用电脑音频会关闭声音采集。系统无法隔离应用声音时，会保留画面并提示。开麦时建议戴耳机，避免扬声器的声音透过空气传回麦克风。
+- 共享中可在顶部单独开关电脑音频。停止共享或停用电脑音频会关闭声音采集。系统无法隔离应用声音时，会保留画面并提示。
 
 ![共享选项](docs/share.png)
 
@@ -68,26 +57,16 @@ cd gomeet
 
 ### 视频硬件加速
 
-默认自动探测。摄像头和共享画面都支持 H.264 硬件编解码。FFmpeg 和驱动支持时，缩放、颜色转换及 MJPEG 摄像头解码也可交给显卡。
+摄像头和屏幕共享都默认探测硬件能力。接收端在窗口和全屏中使用同一块画面，确认纹理可绘制后再切换到直接显示。
 
-- **Windows 11** 共享整块显示器时，优先尝试 DXGI 和 D3D11 纹理直接送入 NVENC、AMF 或 QSV。窗口、无法确认显示器映射或硬件不兼容时使用 Windows Graphics Capture。
-- **Linux** 可选安装 GStreamer 的 `gst-launch-1.0`、`gst-inspect-1.0` 和 PipeWire、H.264 解析、VA 或 NVIDIA 插件。硬件探测通过后，通过桌面门户授权的 PipeWire 连接采集，尝试导入 DMA-BUF 或上传共享内存帧。此路径只把编码后的画面传给 Go。缺少相关工具或未通过探测时使用原有的桌面门户采集与 FFmpeg 编码。
-#### 观看端默认自动选择 GPU 直接显示
-
-直接启动客户端即可。GoMeet 会在程序所在目录查找对应组件，用收到的视频检测当前驱动能否直接显示。硬件路径就绪前，内置播放器继续工作。
-
-| 平台 | 自动尝试的场景 | 同目录组件 |
+| 平台 | 共享采集与编码 | 接收端直接显示 |
 | --- | --- | --- |
-| Windows 11 | 远端摄像头和屏幕共享，窗口与全屏均支持。Media Foundation 硬解后，GoMeet 验证 D3D11 共享纹理能否在观看端打开，交给 MyGo 绘制。 | `gomeet-texture.exe` |
-| Linux | 全屏观看远端共享时打开独立的 Vulkan 窗口。要求 libmpv 支持 gpu-next，并确认解码输出是 Vulkan、VA-API 或 NVDEC 的硬件表面。普通窗口和摄像头继续使用内置播放器。 | `gomeet-present` |
+| Windows 11 | 兼容的整屏优先 DXGI、D3D11 和 NVENC，其他情况使用 Windows Graphics Capture | Media Foundation 解码后由 MyGo 导入 D3D11 共享纹理 |
+| Linux | 桌面门户授权的 PipeWire 流，优先通过 GStreamer 使用 VA 或 NVIDIA 插件 | VA-API 解码后由 MyGo 通过 DMA-BUF 导入 Vulkan |
 
-组件只接收压缩视频。组件缺失、硬件不兼容、启动超时或播放停滞时，GoMeet 自动使用内置播放器。切换回来时要等下一个完整关键帧。内置播放器通过 FFmpeg 在 Windows 尝试 D3D11VA，在 Linux 尝试 CUDA 或 VA-API，再回退到软件解码。请保留 FFmpeg。
+不满足直显条件时，程序会尝试硬件解码后上传或软件解码。通用软件编码使用 OpenH264。驱动、纹理格式和设备可能限制硬件加速。参见[媒体组件、运行依赖和排障](docs/media.md)及 [Linux 采集](docs/pipewire.md)。
 
-常规构建会尝试编译本平台的组件，缺少开发工具时主程序仍可使用。也可以从 [GitHub Actions](https://github.com/ddy314/gomeet/actions/workflows/check.yml) 成功的构建下载对应平台的产物。移动客户端时请把组件一起带上。
-
-如需排查兼容问题，Windows 设置 `GOMEET_MYGO_D3D11=0`，Linux 设置 `GOMEET_GPU_FULLSCREEN=0` 可只关闭直接显示，保留 FFmpeg 硬解。移除变量后恢复自动检测。
-
-如果共享失败或出现花屏，可在启动前设置环境变量，分别排查采集（`GOMEET_SCREEN_CAPTURE=compat`）、编码（`GOMEET_VIDEO_ENCODER=libx264`）和解码（`GOMEET_VIDEO_DECODER=software`）。移除变量后恢复自动探测。
+如需单独关闭直接显示，Windows 设置 `GOMEET_MYGO_D3D11=0`，Linux 设置 `GOMEET_GPU_FULLSCREEN=0`。移除变量后恢复自动探测。
 
 ## 音频与设置
 
@@ -97,7 +76,7 @@ cd gomeet
 
 这两个滑块只影响自己的播放，不会改变发给对方的声音，也不会开启麦克风或电脑音频共享。每一路设为 0% 时仍会跟上实时进度，恢复音量后直接听当前内容。如果对方已经把多种声音混进同一个麦克风，滑块无法将它们拆开。
 
-点击麦克风旁的 **⌃**，分别选择扬声器和麦克风。勾选项是当前设备，选择保存在本机。插拔耳机后，可以打开 **音频设置 → 刷新设备**。建议佩戴耳机以减少回声。
+点击麦克风旁的 **⌃**，分别选择扬声器和麦克风。勾选项是当前设备，选择保存在本机。插拔耳机后，可以打开 **音频设置 → 刷新设备**。开麦时自动启用 [WebRTC AEC3 回声消除](docs/aec.md)，用本机通话播放声作为参考，再做降噪和个人声音增强。组件不可用时保留原有通话功能。
 
 ![通话中的设备菜单](docs/call-devices.png)
 
@@ -135,11 +114,9 @@ cd gomeet
 
 ### 传输与网络适配
 
-双方均为新版且两端都使用 QUIC 时，启用以下策略。旧客户端和 TCP 连接沿用有序视频传输。
-
-- 小型 H.264 差分帧可以通过 QUIC Datagram 发送。分成两到三片时额外发送一片异或校验，可恢复任意一片丢失。关键帧、大帧、语音补发期间或包预算不足时走可靠流。两条路径按视频轨道分别排序，遇到缺口最多预留约 28 毫秒等待，超时后丢弃残帧。
-- 客户端约每 480 毫秒反馈一次丢包、到达抖动和视频延迟变化。持续拥塞时优先压低视频码率和分辨率，再降低帧率。两人高清共享最低可到 540p 30 帧。稳定 15 秒后尝试逐级恢复。切档可能短暂停帧，语音和共享权限保持不变。
-- [测试方法和测量结果](docs/performance.md)
+- 两人会议约每 80 毫秒反馈一次传输状况，多人会议为 80 至 200 毫秒。与旧版互通时仍为 480 毫秒。网络吃紧时优先保留语音，先降低视频码率和分辨率，再降帧率。部分编码器可在线调整码率，分辨率切换仍可能短暂停帧。
+- 双方都使用 QUIC 时，小型差分帧可走 Datagram，分成两到三片时多发一片异或校验。关键帧和大帧走可靠流。双方都支持新版恢复机制时，短时缺口可请求一次补发，无法恢复则请求新关键帧。TCP 回退保留有序传输。
+- [弱网恢复与实测](docs/network-recovery.md) · [性能测试方法](docs/performance.md)
 
 ### 语音传输
 
@@ -180,11 +157,12 @@ sudo /usr/local/bin/gomeet-server -identity /etc/gomeet/server.json -client 203.
 | `internal/voice` | 个人语音特征、流式增强和可选的 OpenCL 推理 |
 | `internal/capture` | Windows DXGI、Windows Graphics Capture 与 Linux 桌面门户 |
 | `internal/loopback` | Windows 进程回环和 Linux PipeWire 应用播放流 |
-| `internal/vcodec` | 摄像头输入、FFmpeg 和 GStreamer 视频编解码 |
+| `internal/vcodec` | 摄像头输入、视频编解码和硬件表面生命周期 |
+| `internal/aec` | 回声处理和播放参考 |
+| `native` | 平台采集、H.264、AEC3 和 GPU 纹理接口 |
 | `internal/relay` | 房间管理与加密连接 |
 | `cmd/gomeet-server` | 服务器入口和配置导出 |
 | `scripts` | 通用客户端构建和服务器安装 |
-| `worker` | 旧版信令服务，新版不使用 |
 
 ## 测试
 

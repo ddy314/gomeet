@@ -13,8 +13,9 @@ import (
 )
 
 // PipeWireEncoder passes the portal's scoped socket, never the user's
-// default PipeWire connection, to a separate GStreamer process.
+// default PipeWire connection, to GStreamer.
 type PipeWireEncoder struct {
+	native    *nativeGST
 	path      string
 	backend   string
 	multipart bool
@@ -24,6 +25,9 @@ func ProbePipeWire(ctx context.Context) *PipeWireEncoder {
 	pref := PreferredEncoder()
 	if pref != "auto" && pref != "h264_nvenc" && pref != "h264_vaapi" {
 		return nil
+	}
+	if e := probeNativeGST(ctx, pref); e != nil {
+		return e
 	}
 	path, err := exec.LookPath("gst-launch-1.0")
 	if err != nil {
@@ -58,7 +62,7 @@ func ProbePipeWire(ctx context.Context) *PipeWireEncoder {
 // Use fixed output caps with aspect-preserving padding. A window resize
 // stays within one H.264 stream. Drop old frames before scaling, never
 // between the H.264 encoder and parser.
-func gstEncoder(o Options, backend string, gop int, multipart bool) []string {
+func gstEncoderChain(o Options, backend string, gop int) []string {
 	dim := fmt.Sprintf(",width=%d,height=%d,pixel-aspect-ratio=1/1,colorimetry=bt601", o.Width, o.Height)
 	rate := fmt.Sprintf("bitrate=%d", o.Bitrate/1000)
 	key := "gop-size=" + strconv.Itoa(gop)
@@ -68,7 +72,7 @@ func gstEncoder(o Options, backend string, gop int, multipart bool) []string {
 		// vapostproc negotiates DMA-BUF where available, and can also
 		// import a shared-memory stream into VA surfaces.
 		args = append(args, "vapostproc", "add-borders=true", "!", "video/x-raw(memory:VAMemory),format=NV12"+dim, "!",
-			"vah264enc", "b-frames=0", "key-int-max="+strconv.Itoa(gop), "rate-control=cbr", rate, "aud=true")
+			"vah264enc", "name=encoder", "b-frames=0", "key-int-max="+strconv.Itoa(gop), "rate-control=cbr", rate, "aud=true")
 	case "gl", "cuda":
 		if backend == "gl" {
 			// Require an actual DMA-BUF here. Falling back to shared memory
@@ -77,13 +81,18 @@ func gstEncoder(o Options, backend string, gop int, multipart bool) []string {
 		}
 		args = append(args, "cudaupload", "!", "cudaconvertscale", "add-borders=true", "!",
 			"video/x-raw(memory:CUDAMemory),format=NV12"+dim, "!",
-			"nvh264enc", "aud=true", "bframes=0", "preset=p3", "tune=ultra-low-latency", "zerolatency=true",
-			key, "rc-mode=cbr", rate, "vbv-buffer-size="+strconv.Itoa(o.Bitrate/2000), "repeat-sequence-header=true")
+			"nvh264enc", "name=encoder", "aud=true", "bframes=0", "preset=p3", "tune=ultra-low-latency", "zerolatency=true",
+			key, "rc-mode=vbr", "max-bitrate="+strconv.Itoa(o.Bitrate/1000), rate, "vbv-buffer-size="+strconv.Itoa(o.Bitrate/2000), "repeat-sequence-header=true")
 	default:
 		args = append(args, "videoconvertscale", "add-borders=true", "!", "video/x-raw,format=I420"+dim, "!",
-			"openh264enc", "complexity=low", "rate-control=bitrate", "multi-thread=4", key, fmt.Sprintf("bitrate=%d", o.Bitrate))
+			"openh264enc", "name=encoder", "complexity=low", "rate-control=bitrate", "multi-thread=4", key, fmt.Sprintf("bitrate=%d", o.Bitrate))
 	}
 	args = append(args, "!", "h264parse", "config-interval=-1", "!", "video/x-h264,stream-format=byte-stream,alignment=au", "!")
+	return args
+}
+
+func gstEncoder(o Options, backend string, gop int, multipart bool) []string {
+	args := gstEncoderChain(o, backend, gop)
 	if multipart {
 		args = append(args, "multipartmux", "boundary=GoMeet", "!")
 	}
@@ -98,6 +107,9 @@ func (e *PipeWireEncoder) Encode(ctx context.Context, o Options, node uint32, re
 		return errors.New("invalid desktop stream")
 	}
 	modes := []string{e.backend, "software"}
+	if e.backend == "software" {
+		modes = modes[:1]
+	}
 	if e.backend == "cuda" {
 		modes = []string{"gl", "cuda", "software"}
 	}
@@ -122,6 +134,14 @@ func (e *PipeWireEncoder) Encode(ctx context.Context, o Options, node uint32, re
 
 func (e *PipeWireEncoder) pipe(ctx context.Context, o Options, node uint32, mode string, fd *os.File, emit func([]byte)) error {
 	defer fd.Close()
+	if e.native != nil {
+		src := fmt.Sprintf("pipewiresrc fd=%d path=%d do-timestamp=true keepalive-time=100 ! queue max-size-buffers=2 max-size-time=0 max-size-bytes=0 leaky=downstream ! ", fd.Fd(), node)
+		timeout := 3 * time.Second
+		if mode == "gl" {
+			timeout = 1100 * time.Millisecond
+		}
+		return e.native.run(ctx, src, o, mode, min(20, o.FPS), timeout, emit)
+	}
 	child, cancel := context.WithCancel(ctx)
 	defer cancel()
 	args := []string{"-q", "pipewiresrc", "fd=3", fmt.Sprintf("path=%d", node), "do-timestamp=true", "keepalive-time=100",

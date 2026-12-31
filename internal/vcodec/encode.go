@@ -35,7 +35,7 @@ func PreferredEncoder() string {
 
 func knownEncoder(name string) bool {
 	switch name {
-	case "auto", "libx264", "h264_nvenc", "h264_qsv", "h264_amf", "h264_vaapi":
+	case "auto", "openh264", "libx264", "h264_nvenc", "h264_qsv", "h264_amf", "h264_vaapi":
 		return true
 	}
 	return false
@@ -65,10 +65,25 @@ func (o *Options) normalize() error {
 }
 
 // Encode accepts immutable RGBA frames and emits owned Annex B access units.
-// With Camera set and nil frames, FFmpeg opens the local camera directly.
+// Prefer a native device and in-process codec, retaining a CLI fallback.
 func Encode(ctx context.Context, o Options, frames <-chan *image.RGBA, emit func([]byte)) error {
 	if err := o.normalize(); err != nil {
 		return err
+	}
+	if os.Getenv("GOMEET_MEDIA") != "cli" && o.Camera && frames == nil && o.Encoder == "auto" {
+		if err := EncodeNativeCamera(ctx, o, emit); err == nil || ctx.Err() != nil || Path() == "" {
+			return err
+		}
+	}
+	if frames != nil && (o.Encoder == "auto" || o.Encoder == "openh264" || o.Encoder == "h264_nvenc" || o.Encoder == "h264_vaapi") {
+		if a := nativeMedia(); a != nil {
+			if err := a.encodeFrames(ctx, o, frames, emit); err == nil || ctx.Err() != nil || Path() == "" {
+				return err
+			}
+		}
+	}
+	if o.Encoder == "openh264" {
+		o.Encoder = "libx264"
 	}
 	path := Path()
 	if path == "" {

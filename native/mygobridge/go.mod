@@ -1,0 +1,5 @@
+module github.com/egoist/mygo/gomeetbridge
+
+go 1.27.3
+
+require github.com/egoist/mygo v1.0.0-beta.18

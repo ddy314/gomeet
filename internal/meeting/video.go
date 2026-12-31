@@ -184,6 +184,8 @@ type publisher struct {
 	ctx     context.Context
 	cancel  context.CancelFunc
 	adjust  chan vcodec.Options
+	control atomic.Pointer[vcodec.Control]
+	lastKey time.Time
 	opts    vcodec.Options
 	live    atomic.Bool
 	fps     atomic.Int32
@@ -230,8 +232,27 @@ func (v *publisher) resize(peers int, both bool, level int) {
 	if next == v.opts {
 		return
 	}
+	previous := v.opts
 	v.opts = next
 	v.fps.Store(int32(next.FPS))
+	previous.Bitrate = next.Bitrate
+	if previous == next && v.control.Load().Apply(vcodec.Update{Bitrate: next.Bitrate}) {
+		return
+	}
+	v.replaceEncoder(next)
+}
+
+func (v *publisher) requestIDR() {
+	if v.adjust == nil || v.opts.Bitrate == 0 || time.Since(v.lastKey) < 350*time.Millisecond {
+		return
+	}
+	v.lastKey = time.Now()
+	if !v.control.Load().Apply(vcodec.Update{Bitrate: v.opts.Bitrate, Key: true}) && v.live.Load() {
+		v.replaceEncoder(v.opts)
+	}
+}
+
+func (v *publisher) replaceEncoder(next vcodec.Options) {
 	select {
 	case <-v.adjust:
 	default:
@@ -257,10 +278,6 @@ func (s *Session) StopShare() {
 
 func (r *room) startVideo(kind int, src capture.Source, q Quality, sound bool) error {
 	if r.sources[kind] != nil {
-		return nil
-	}
-	if !vcodec.Available() {
-		r.videoWarning = "视频需要 FFmpeg。请先安装，或将它放到 GoMeet 旁边。"
 		return nil
 	}
 	if kind == screen && sound && r.audio.Disabled {
@@ -373,9 +390,9 @@ outer:
 			break outer
 		case err := <-encoderDone:
 			if err != nil && !errors.Is(err, context.Canceled) {
-				warning = "屏幕编码失败，请检查 FFmpeg 或尝试流畅模式。"
+				warning = "屏幕编码失败，请检查视频组件或尝试流畅模式。"
 				if v.kind == camera {
-					warning = "无法打开摄像头，请检查设备、系统权限和 FFmpeg。"
+					warning = "无法打开摄像头，请检查设备、系统权限和视频组件。"
 				}
 			}
 			break outer
@@ -388,6 +405,9 @@ outer:
 				return
 			}
 			child, cancel := context.WithCancel(v.ctx)
+			ctl := new(vcodec.Control)
+			child = vcodec.WithControl(child, ctl)
+			v.control.Store(ctl)
 			stop = cancel
 			encoderDone = make(chan error, 1)
 			go func(done chan error) {

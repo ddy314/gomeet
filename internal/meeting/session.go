@@ -253,7 +253,7 @@ func (r *room) toggleMic() error {
 		r.closeMic()
 	} else {
 		r.micEpoch.Add(1)
-		mic, err := startMic(r.ctx, r.session.backend, r.audio, r.track, &r.session.input)
+		mic, err := startMic(r.ctx, r.session.backend, r.audio, r.track, &r.session.input, &r.mixer.echo)
 		if err != nil {
 			r.warning = "无法打开麦克风，请检查系统权限或重新选择输入设备"
 			return r.send(message{Type: "mute", Muted: true})
@@ -286,7 +286,7 @@ func (r *room) handle(msg message) error {
 		}
 	case "media":
 		if p := r.peers[msg.From]; p != nil && !p.failed && p.link != nil && len(msg.Packet) > 0 && len(msg.Packet) <= relay.MaxPacket {
-			if r.receiveVideoUpdate(p, msg.Packet) {
+			if r.receiveVideoRequest(p, msg.Packet, time.Now()) || r.receiveVideoUpdate(p, msg.Packet) {
 				return nil
 			}
 			r.receiveMedia(p, msg.Packet)
@@ -306,6 +306,7 @@ func (r *room) loop() error {
 	incoming := r.conn.Events(r.ctx)
 	go r.sendMedia(r.media)
 	go r.sendMedia(r.repairs)
+	go r.sendMedia(r.vq.retries) // A blocked retry must not hold up live speech.
 	repairTick := time.NewTicker(10 * time.Millisecond)
 	defer repairTick.Stop()
 	ticker := time.NewTicker(120 * time.Millisecond)

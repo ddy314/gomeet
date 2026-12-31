@@ -1,5 +1,7 @@
-// Windows 11. Input: little-endian length and one Annex B access unit.
-// Output: producer's NT handle, width and height. No raw pixels on the pipe.
+// In-process Media Foundation decoder. The window duplicates each newly
+// published NT handle. No raw video crosses the C ABI.
+#include <new>
+#include <cstring>
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #define _WIN32_WINNT 0x0a00
@@ -14,9 +16,7 @@
 #include <wmcodecdsp.h>
 #include <wrl/client.h>
 #include <cstdint>
-#include <cstdio>
-#include <fcntl.h>
-#include <io.h>
+
 
 using Microsoft::WRL::ComPtr;
 
@@ -67,7 +67,10 @@ struct Surface {
     }
 };
 
+struct Record { uint64_t handle; uint32_t width, height; };
+
 struct Decoder {
+    Record output{};
     ComPtr<ID3D11Device> dev;
     ComPtr<ID3D11DeviceContext> context;
     ComPtr<ID3D11VideoDevice> video;
@@ -184,22 +187,20 @@ struct Decoder {
         HRESULT blit = renderer->VideoProcessorBlt(processor.Get(), out.Get(), 0, 1, &stream);
         CHECK(target->mutex->ReleaseSync(0));
         CHECK(blit);
-        struct Record { uint64_t handle; uint32_t width, height; };
-        Record record{reinterpret_cast<uintptr_t>(target->handle), width, height};
-        if (fwrite(&record, sizeof(record), 1, stdout) != 1 || fflush(stdout)) return E_FAIL;
+        output = {reinterpret_cast<uintptr_t>(target->handle), width, height};
         return S_OK;
     }
 
-    HRESULT push(DWORD size) {
+    HRESULT push(const uint8_t *bytes, DWORD size) {
+        output = {};
         ComPtr<IMFSample> sample;
         ComPtr<IMFMediaBuffer> data;
         CHECK(MFCreateSample(&sample));
         CHECK(MFCreateMemoryBuffer(size, &data));
         BYTE *p;
         CHECK(data->Lock(&p, nullptr, nullptr));
-        size_t n = fread(p, 1, size, stdin);
+        memcpy(p, bytes, size);
         CHECK(data->Unlock());
-        if (n != size) return E_FAIL;
         CHECK(data->SetCurrentLength(size));
         CHECK(sample->AddBuffer(data.Get()));
         CHECK(sample->SetSampleTime(stamp));
@@ -222,21 +223,24 @@ struct Decoder {
     }
 };
 
-int main() {
-    _setmode(_fileno(stdin), _O_BINARY);
-    _setmode(_fileno(stdout), _O_BINARY);
-    if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)) || FAILED(MFStartup(MF_VERSION))) return 1;
-    HRESULT hr;
-    {
-        Decoder d;
-        hr = d.init();
-        DWORD size;
-        while (SUCCEEDED(hr) && fread(&size, sizeof(size), 1, stdin) == 1) {
-            if (size == 0 || size > (4u << 20)) return 1;
-            hr = d.push(size);
-        }
-    }
+#define API extern "C" __declspec(dllexport)
+API Decoder *gm_texture_open() {
+    if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) return nullptr;
+    if (FAILED(MFStartup(MF_VERSION))) {CoUninitialize();return nullptr;}
+    auto d = new(std::nothrow) Decoder;
+    if (d && SUCCEEDED(d->init())) return d;
+    delete d;
     MFShutdown();
     CoUninitialize();
-    return FAILED(hr) ? 1 : 0;
+    return nullptr;
+}
+API int gm_texture_push(Decoder *d, const uint8_t *bytes, uint32_t n, Record *out) {
+    if (!n || n > (4u << 20) || FAILED(d->push(bytes,n))) return -1;
+    *out = d->output;
+    return out->handle ? 1 : 0;
+}
+API void gm_texture_close(Decoder *d) {
+    delete d;
+    MFShutdown();
+    CoUninitialize();
 }

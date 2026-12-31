@@ -23,6 +23,12 @@ func Stream(parent context.Context, emit func([]float32)) error {
 	if err := parent.Err(); err != nil {
 		return err
 	}
+	name := fmt.Sprintf("gomeet-share-%d-%d", os.Getpid(), time.Now().UnixNano())
+	if os.Getenv("GOMEET_MEDIA") != "cli" {
+		if p := loadPipeWire(); p != nil {
+			return p.stream(parent, name, emit)
+		}
+	}
 	for _, tool := range []string{"pw-record", "pw-dump", "pw-link"} {
 		if _, err := exec.LookPath(tool); err != nil {
 			return hint("共享电脑音频需要安装 " + tool)
@@ -30,7 +36,7 @@ func Stream(parent context.Context, emit func([]float32)) error {
 	}
 	ctx, cancel := context.WithCancelCause(parent)
 	defer cancel(nil)
-	name := fmt.Sprintf("gomeet-share-%d-%d", os.Getpid(), time.Now().UnixNano())
+
 	props := fmt.Sprintf(`{"node.name":"%s","node.autoconnect":false,"stream.dont-remix":true,"adapter.auto-port-config":{"mode":"dsp","position":"preserve"}}`, name)
 	record := exec.CommandContext(ctx, "pw-record", "--target", "0", "--properties", props,
 		"--latency", "10ms", "--raw", "--format", "f32", "--rate", "48000", "--channels", "2", "--channel-map", "FL,FR", "-")
