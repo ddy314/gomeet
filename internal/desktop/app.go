@@ -87,6 +87,11 @@ func loadPreferences(file string) preferences {
 }
 
 func Run() {
+	mygo.App.SetName("GoMeet")
+	if !mygo.App.RequestSingleInstanceLock() {
+		return
+	}
+	registerErr := mygo.App.RegisterURLScheme("gomeet")
 	dir, err := os.UserConfigDir()
 	var file string
 	var prefs preferences
@@ -97,28 +102,51 @@ func Run() {
 	if prefs.Name == "" {
 		prefs.Name = "访客"
 	}
-	mygo.App.SetName("GoMeet")
+	a := newApp(prefs, file)
+	a.endpoint = loadProfile()
+	if registerErr != nil {
+		log.Printf("注册邀请链接失败: %v", registerErr)
+		a.errText.Set("无法注册邀请链接，可将链接粘贴到会议号输入框")
+	}
+	mygo.App.OnOpenURL(func(raw string) {
+		if a.viewContext == nil {
+			a.receiveInvite(raw)
+			return
+		}
+		a.viewContext.Post(func() { a.receiveInvite(raw) })
+	})
+	a.updates = newUpdates()
 	mygo.App.WhenReady(func() {
-		a := newApp(prefs, file)
-		a.endpoint = loadProfile()
 		win := mygo.NewWindow(mygo.WindowOptions{
 			Title: "GoMeet", Width: 1056, Height: 664, MinWidth: 800, MinHeight: 560,
 			UseContentSize: true, BackgroundColor: "#101318", Content: ui.View(a.view),
 		})
 		a.window = win
+		mygo.App.OnSecondInstance(func(_ []string, _ string) {
+			if win.IsMinimized() {
+				win.Restore()
+			}
+			win.Show()
+			win.Focus()
+			// MyGo delivers the URL to OnOpenURL after this callback.
+		})
 		var buf bytes.Buffer
 		if png.Encode(&buf, logo.Image(128, 128, color.White)) == nil {
 			_ = win.SetIcon(buf.Bytes())
 		}
 		win.OnClosed(a.stop)
 	})
-	if err := mygo.App.Run(); err != nil {
+	err = mygo.App.Run()
+	// Never exit in the middle of replacing the portable application files.
+	a.updates.close()
+	if err != nil {
 		log.Fatal(err)
 	}
 }
 
 type app struct {
 	window               screenWindow
+	viewContext          *ui.Context
 	endpoint             relay.Endpoint
 	levels               meeting.Levels
 	audio                *ui.Signal[meeting.Audio]
@@ -130,6 +158,8 @@ type app struct {
 	enrollVoice          func(context.Context, string, <-chan struct{}, func(meeting.EnrollProgress)) (*voice.Profile, error)
 	file                 string
 	name, input, errText *ui.Signal[string]
+	invitation           *ui.Signal[string]
+	updates              *updates
 	micOn, busy, inCall  *ui.Signal[bool]
 	state                *ui.Signal[*meeting.State]
 	session              *meeting.Session
@@ -143,7 +173,7 @@ func newApp(p preferences, file string) *app {
 		levels: p.Levels, audio: ui.NewSignal(p.audio(false)),
 		enrollVoice: meeting.EnrollVoice,
 		general:     ui.NewSignal(p.General), audioError: ui.NewSignal(""), listDevices: meeting.ListDevices, listSources: capture.Sources,
-		file: file, name: ui.NewSignal(p.Name), input: ui.NewSignal(""),
+		file: file, name: ui.NewSignal(p.Name), input: ui.NewSignal(""), invitation: ui.NewSignal(""),
 		errText: ui.NewSignal(""), settings: ui.NewSignal(""), micOn: ui.NewSignal(p.General.StartUnmuted),
 		busy: ui.NewSignal(false), inCall: ui.NewSignal(false), state: ui.NewSignal(&meeting.State{}),
 		now: ui.NewSignal(time.Now()),
@@ -204,6 +234,33 @@ func (a *app) leave() {
 	a.micOn.Set(a.general.Peek().StartUnmuted && !a.audio.Peek().Disabled)
 }
 
+func (a *app) receiveInvite(raw string) {
+	// Never switch an active call or queue an unexpected join after leaving.
+	if a.session == nil && !a.busy.Peek() && !a.inCall.Peek() {
+		a.invitation.Set(raw)
+	}
+}
+
+func (a *app) joinInvitation(raw, _ string) {
+	if raw == "" {
+		return
+	}
+	a.invitation.Set("")
+	invite, err := meeting.ParseInviteURL(raw)
+	if err != nil {
+		a.errText.Set(err.Error())
+		return
+	}
+	if !relay.ValidName(strings.TrimSpace(a.name.Peek())) {
+		a.name.Set("访客")
+	}
+	// An external link never authorizes a live microphone, even if the
+	// user normally joins unmuted. This does not change their preference.
+	a.micOn.Set(false)
+	a.input.Set(invite.Code)
+	a.connect(false)
+}
+
 func (a *app) connect(create bool) {
 	if a.session != nil || a.settings.Peek() != "" {
 		return
@@ -250,6 +307,7 @@ func (a *app) connect(create bool) {
 
 func (a *app) view() {
 	c := ui.Current()
+	a.viewContext = c
 	theme := *ui.DarkTheme()
 	theme.Background, theme.Surface, theme.Border = dark, raised, line
 	theme.SurfaceHover, theme.SurfacePressed = hover, tile
@@ -266,12 +324,21 @@ func (a *app) view() {
 	var stop func()
 	tick = func() {
 		a.now.Set(time.Now())
+		if a.updates != nil {
+			a.updateTick()
+		}
 		stop = c.After(time.Second, tick)
 	}
 	stop = c.After(time.Second, tick)
 	ui.OnCleanup(func() { stop(); a.stop() })
 	ui.Show(a.inCall, a.roomView, a.home)
 	ui.DialogFor(a.settings, a.settingsPanel)
+	ui.Watch(func() string {
+		if a.settings.Get() != "" {
+			return ""
+		}
+		return a.invitation.Get()
+	}, a.joinInvitation)
 }
 
 func (a *app) clock() string {

@@ -80,6 +80,14 @@ func (a *app) settingsPanel(initial string, panel ui.Element) {
 				preference("入会时静音", "每次入会前都可以单独调整麦克风状态。", muted)
 				preference("显示会议时长", "在会议窗口右上角显示通话计时。", timer)
 				preference("离开会议前确认", "点击离开会议时先询问，避免误触。", confirm)
+				if u := a.updates; u != nil {
+					ui.Row().Style(s.Height(52), s.Gap(10)).Children(func() {
+						ui.Text(a.updateSummary).Style(s.Grow(1), s.FontSize(13), s.TextColor(light))
+						if u.relaunch != nil {
+							ui.Button("检查更新").Style(textAction, s.NoShrink(true)).OnClick(u.check)
+						}
+					})
+				}
 			case audioTab:
 				a.audioSection(out, in, output, input, voice)
 			case voiceTab:

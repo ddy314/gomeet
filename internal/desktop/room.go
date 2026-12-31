@@ -24,9 +24,11 @@ func (a *app) roomView() {
 	shareOpen := ui.NewSignal(false)
 	ui.Dialog(shareOpen, func(panel ui.Element) { a.sharePanel(shareOpen, panel) })
 	copied := ui.NewSignal("")
+	copiedKind := ui.NewSignal("")
 	var reset func()
-	copyCode := func() {
-		c.WriteClipboardThen(invite.Code, func(err error) {
+	copyInvitation := func(kind, value string) {
+		c.WriteClipboardThen(value, func(err error) {
+			copiedKind.Set(kind)
 			if err != nil {
 				copied.Set("复制失败")
 			} else {
@@ -35,7 +37,7 @@ func (a *app) roomView() {
 			if reset != nil {
 				reset()
 			}
-			reset = c.After(2*time.Second, func() { copied.Set("") })
+			reset = c.After(2*time.Second, func() { copied.Set(""); copiedKind.Set("") })
 		})
 	}
 	ui.OnCleanup(func() {
@@ -67,18 +69,28 @@ func (a *app) roomView() {
 	a.withScreen(func(screen *screenView) {
 		ui.Column().Style(page, s.Background(dark), s.Padding(0, 16), s.TextColor(foreground)).Children(func() {
 			ui.Row().Style(s.Height(68), s.Gap(12), s.Padding(0, 4, 0, 8)).Children(func() {
-				brand(foreground)
-				ui.Box().Style(s.Width(1), s.Height(20), s.Margin(0, 8), s.Background(line))
-				ui.Text(invite.DisplayCode()).Style(s.FontSize(17), s.LetterSpacing(.6), s.FontWeight(s.Medium))
-				ui.Button("").Label("复制会议号").Style(textAction, feedback, s.Width(120), s.Padding(0, 6)).OnClick(copyCode).Children(func() {
-					ui.Show(func() bool { return copied.Get() == "已复制" }, func() { icon(check, 18) }, func() { icon(copyIcon, 18) })
-					ui.Text(func() string {
-						if copied.Get() != "" {
-							return copied.Get()
-						}
-						return "复制会议号"
-					})
+				ui.Show(func() bool { return c.Size().Get().Width >= 960 }, func() {
+					brand(foreground)
+					ui.Box().Style(s.Width(1), s.Height(20), s.Margin(0, 8), s.Background(line))
 				})
+				ui.Text(invite.DisplayCode()).Style(s.FontSize(17), s.LetterSpacing(.6), s.FontWeight(s.Medium))
+				for _, kind := range []string{"复制邀请链接", "复制会议号"} {
+					ui.Button("").Label(kind).Style(textAction, feedback, s.Padding(0, 6), s.NoShrink(true)).OnClick(func() {
+						value := invite.Code
+						if kind == "复制邀请链接" {
+							value = invite.URL()
+						}
+						copyInvitation(kind, value)
+					}).Children(func() {
+						ui.Show(func() bool { return copiedKind.Get() == kind && copied.Get() == "已复制" }, func() { icon(check, 18) }, func() { icon(copyIcon, 18) })
+						ui.Text(func() string {
+							if copiedKind.Get() == kind && copied.Get() != "" {
+								return copied.Get()
+							}
+							return kind
+						})
+					})
+				}
 				ui.Spacer()
 				ui.Row().Style(s.Gap(8), s.TextColor(light)).Children(func() {
 					icon(users, 18)

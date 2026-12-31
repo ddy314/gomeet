@@ -39,6 +39,20 @@ func click(t *testing.T, tt *ui.Tester, label string) {
 }
 
 func TestDesktop(t *testing.T) {
+	old := meeting.InviteBaseURL
+	t.Cleanup(func() { meeting.InviteBaseURL = old })
+	for _, test := range []struct{ name, base string }{
+		{"protocol", ""},
+		{"https", "https://ddy314.github.io/gomeet/join/"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			meeting.InviteBaseURL = test.base
+			testDesktop(t)
+		})
+	}
+}
+
+func testDesktop(t *testing.T) {
 	app := newApp(preferences{Name: "小夏"}, "")
 	app.endpoint = relaytest.Start(t)
 	tt := ui.NewTester(app.view, 1056, 664)
@@ -71,6 +85,7 @@ func TestDesktop(t *testing.T) {
 	}
 	tt.Advance(time.Second)
 	shot(t, tt, "waiting")
+	tt.Resize(800, 560)
 	click(t, tt, "复制会议号")
 	if !tt.HasText("已复制") {
 		t.Fatal("missing copy feedback", tt.Texts())
@@ -83,6 +98,12 @@ func TestDesktop(t *testing.T) {
 	if !relay.ValidCode(invitation) || invitation != app.state.Peek().Invite.Code {
 		t.Fatal("no invitation on clipboard", invitation)
 	}
+	click(t, tt, "复制邀请链接")
+	invitation = tt.Clipboard()
+	if parsed, err := meeting.ParseInviteURL(invitation); err != nil || parsed.Code != app.state.Peek().Invite.Code {
+		t.Fatal("no invitation link on clipboard", invitation, err)
+	}
+	tt.Resize(1056, 664)
 	friend := newApp(preferences{Name: "林溪"}, "")
 	friend.endpoint = app.endpoint
 	other := ui.NewTester(friend.view, 1056, 664)

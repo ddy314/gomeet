@@ -1,16 +1,24 @@
 # GoMeet
 
-GoMeet 是面向 Windows 11 和 Linux 的小型会议应用。最多 6 人可以一起语音通话、开摄像头、共享屏幕和电脑声音。使用同一台服务器的朋友只要交换 9 位会议号就能入会，无需注册。
+GoMeet 是面向 Windows 11 和 Linux 的小型会议应用。最多 6 人可以一起语音通话、开摄像头、共享屏幕和电脑声音。使用同一台服务器的朋友点击邀请链接就能入会，无需注册或手动输入会议号。
 
 ![GoMeet 首页](docs/home.png)
 
 ## 下载运行
 
-1. 在 [GitHub Actions](https://github.com/ddy314/gomeet/actions/workflows/check.yml) 打开最近一次成功的 main 构建。从 Artifacts 下载 **GoMeet-Windows-x64** 或 **GoMeet-Linux-x64**，完整解压。以 `codec-` 开头的包只包含编解码组件。
-2. 向服务器管理员私下索取 **`client.json`**，放在主程序旁。它含有服务器地址、证书和访问密钥。只发给可信的参会人，勿上传到公开仓库。
-3. Windows 11 双击 **GoMeet.exe**。Linux 在解压目录中运行 `chmod +x gomeet && ./gomeet`。Linux 需要 GTK 4、中文字体、PulseAudio 或 PipeWire-Pulse 和[视频运行库](docs/media.md#视频怎么处理)。Wayland 共享需要 PipeWire 和桌面门户。
+**[下载 Windows x64 完整包](https://github.com/ddy314/gomeet/releases/latest/download/GoMeet-windows-x64.zip)** · **[下载 Linux x64 完整包](https://github.com/ddy314/gomeet/releases/latest/download/GoMeet-linux-x64.tar.gz)** · [所有版本](https://github.com/ddy314/gomeet/releases)
 
-完整包自带 H.264 编解码组件，无需另外安装 FFmpeg 命令行或编译器。更新时先退出程序，保留自己的配置，成套更新主程序及同目录的库。
+1. 将完整包解压到自己有写入权限的独立目录。旧版用户只需手动升级这一次，先退出旧客户端，保留原来的 `client.json`。
+2. 第一次使用时，向管理员私下索取同一台会议服务器的 **`client.json`**，放在主程序旁。它含有服务器地址、证书和访问密钥。只发给可信的参会人，勿上传到公开仓库。
+3. Windows 11 双击 **GoMeet.exe**。Linux 在解压目录中运行 `./gomeet`，需要 GTK 4、中文字体、PulseAudio 或 PipeWire-Pulse 和[视频运行库](docs/media.md#视频怎么处理)。Wayland 共享需要 PipeWire 和桌面门户。
+
+首次启动会为当前系统用户注册 `gomeet://` 链接。移动目录后，请在新位置运行一次。完整包自带 H.264 编解码组件，无需另外安装 FFmpeg 命令行或编译器。
+
+### 自动更新
+
+正式版启动时检查 GitHub Releases，之后每 4 小时检查一次。发现新版后，GoMeet 会在首页自动下载、验证签名并更新主程序和配套库。重启前会显示 5 秒倒计时。连接会议、通话或打开设置时不会自动重启。更新保留旁边的 `client.json` 和用户目录中的个人设置。
+
+在 **设置 → 常规** 可查看版本和更新状态，也可以点 **检查更新**。下载失败时会在 15 分钟后重试。请保留主程序原名，确保解压目录和它的上级目录均可写。若新版首次启动在显示窗口前崩溃，再次启动时客户端会尝试恢复上一版。
 
 ### 从源码构建
 
@@ -21,14 +29,16 @@ git clone https://github.com/ddy314/gomeet.git
 cd gomeet
 ```
 
-Windows 在 PowerShell 中运行 `./scripts/build.cmd`，Linux 运行 `GOMEET_AEC_SOURCE=1 ./scripts/build.sh`。产物在 `dist` 中。以后可在仓库中运行 `git pull --ff-only`，再执行相应构建命令。配置独立保存，开发时也可通过 `GOMEET_PROFILE` 指定路径。
+Windows 在 PowerShell 中运行 `./scripts/build.cmd`，Linux 运行 `GOMEET_AEC_SOURCE=1 ./scripts/build.sh`。产物在 `dist` 中。本地开发构建默认关闭自动更新，避免覆盖正在调试的代码。可以通过 `GOMEET_PROFILE` 指定配置路径。正式版由[发布工作流](.github/workflows/check.yml)构建，详见[发布说明](docs/releases.md)。
 
 ## 开始通话
 
-1. 双方打开配置好同一台服务器的新版 GoMeet。旧版的邀请链接和会议号无法使用。
-2. 发起人填写昵称，点击 **新建会议**，再点左上方的 **复制会议号**。屏幕上每 3 位一组，复制出来是连续的 9 位数字。
-3. 朋友输入或粘贴会议号，点击 **加入会议**。
-4. 默认静音入会。点击麦克风图标或按 **Ctrl+M** 说话。发言人的头像会显示绿色光环。
+1. 发起人填写昵称，点击 **新建会议**，再点左上角的 **复制邀请链接**，把链接发给朋友。
+2. 朋友点击链接后，浏览器会尝试打开 GoMeet。若出现确认提示，请允许打开应用。浏览器拦截自动唤起时，点邀请页的 **打开 GoMeet**。客户端已在运行时会使用原窗口。
+3. 通过链接自动入会时，GoMeet 使用本机昵称，始终静音且不开摄像头。要发言时点击麦克风图标或按 **Ctrl+M**。已在会议中时，其他邀请只会带你回到当前窗口。
+4. 如果聊天软件不让打开链接，可以把完整链接粘贴到首页的会议号输入框，也可以用会中 **复制会议号** 分享 9 位数字。
+
+链接只包含会议号，邀请页从网址的 `#` 后读取它。服务器凭据始终取自本机配置。请只向参会人发送邀请。
 
 底部从左到右依次为麦克风、音频设备、摄像头、共享屏幕、播放音量、离开会议。悬停显示操作名称，键盘也可以聚焦按钮。
 

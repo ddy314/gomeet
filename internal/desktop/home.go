@@ -12,6 +12,9 @@ func (a *app) home() {
 		ui.Row().Style(s.Height(80), s.Padding(0, 32)).Children(func() {
 			brand(foreground)
 			ui.Spacer()
+			if a.updates != nil {
+				ui.Text(a.updates.banner).Style(s.FontSize(13), s.TextColor(highlight), s.Margin(0, 18, 0, 0))
+			}
 			ui.Text(a.clock).Style(s.FontSize(15), s.TextColor(light), s.FontWeight(s.Medium))
 			ui.Box().Style(s.Width(1), s.Height(19), s.Background(line), s.Margin(0, 15, 0, 21))
 			a.settingsButton()
@@ -28,7 +31,7 @@ func (a *app) home() {
 						ui.Text("或").Style(s.FontSize(13), s.TextColor(light))
 						ui.Box().Style(s.Grow(1), s.Height(1), s.Background(line))
 					})
-					field(a.input, "会议号", "输入 9 位会议号", numberIcon, func() { a.connect(false) })
+					field(a.input, "会议号", "输入会议号或粘贴邀请链接", numberIcon, func() { a.connect(false) })
 					action("加入会议", enterIcon, subtle, func() { a.connect(false) })
 					ui.Show(func() bool { return a.audioError.Get() != "" }, func() { ui.Text(a.audioError).Style(s.FontSize(13), s.TextColor(danger)) })
 					ui.Show(func() bool { return a.errText.Get() != "" }, func() {
