@@ -130,6 +130,7 @@ type videoQueue struct {
 	nextIDR        [2]time.Time
 	nextRepair     time.Time
 	pressure       atomic.Int32
+	writeTime      atomic.Int64
 	bytes          *rate.Limiter
 	pending        chan videoMessage
 	space          chan struct{}
@@ -195,10 +196,14 @@ func (q *videoQueue) write(ctx context.Context, m videoMessage, reduced *rate.Li
 	if !m.current() {
 		return nil
 	}
-	if !m.created.IsZero() && time.Since(m.created) > 85*time.Millisecond {
+	start := time.Now()
+	if !m.created.IsZero() && start.Sub(m.created) > 85*time.Millisecond {
 		q.pressure.Add(1)
 	}
-	return q.transmit(m, send)
+	err := q.transmit(m, send)
+	// Exclude both local pacers from the transport's busy time.
+	q.writeTime.Add(int64(time.Since(start)))
+	return err
 }
 
 // Queue about one 30 fps interval at the tighter of the two pacers.

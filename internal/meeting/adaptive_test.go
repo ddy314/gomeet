@@ -272,6 +272,44 @@ func TestFailedQualityProbeBacksOff(t *testing.T) {
 	}
 }
 
+func TestVideoWriterHeadroom(t *testing.T) {
+	r, _ := repairRoom()
+	src := &publisher{kind: screen, quality: HighDetail, adjust: make(chan vcodec.Options, 1)}
+	r.sources[screen] = src
+	r.rebalance()
+	r.vq.pending = make(chan videoMessage, 2)
+	now := time.Now()
+	run := func(samples int, busy time.Duration) {
+		for range samples {
+			r.vq.writeTime.Add(int64(busy))
+			r.checkPaths(now)
+			now = now.Add(reportPeriod)
+		}
+	}
+	run(5, 75*time.Millisecond)
+	if r.control.level != 0 {
+		t.Fatal("no backlog, should keep full detail")
+	}
+	// Writes block the encoder even though the queue is too short
+	// to accumulate three records older than 85 ms per interval.
+	r.vq.pending <- videoMessage{}
+	r.vq.pending <- videoMessage{}
+	run(2, 75*time.Millisecond)
+	if r.control.level != 2 {
+		t.Fatal("writer saturation did not cut the rate", r.control)
+	}
+	<-r.vq.pending
+	<-r.vq.pending
+	run(150, 52*time.Millisecond)
+	if r.control.level != 2 {
+		t.Fatal("tried to upgrade on a busy link", r.control)
+	}
+	run(175, 0)
+	if r.control.level != 0 || src.opts.Height != 1440 || src.opts.FPS != 60 {
+		t.Fatal("failed to recover after the writer drained", r.control, src.opts)
+	}
+}
+
 func TestClockCorrection(t *testing.T) {
 	now := time.Now()
 	s := speaker{newest: 1, playedSeq: 65535, newestAt: now, deadline: now}

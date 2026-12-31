@@ -185,6 +185,7 @@ type congestion struct {
 	next, changed, lastBad time.Time
 	probing                bool
 	recovery               time.Duration
+	writeLoad              float64
 }
 
 // Count pairs, not empty ticks between reports. Isolated loss must not
@@ -247,16 +248,29 @@ func (r *room) checkPaths(now time.Time) {
 	if now.Before(c.next) {
 		return
 	}
+	interval := reportPeriod
+	if !c.next.IsZero() {
+		interval += now.Sub(c.next)
+	}
 	c.next = now.Add(reportPeriod)
 	blocked := r.vq.pressure.Swap(0)
+	busy := time.Duration(r.vq.writeTime.Swap(0))
 	if r.sources[camera] == nil && r.sources[screen] == nil {
 		*c = congestion{next: c.next}
 		return
 	}
-	// Many bundles queued over 85 ms in one interval indicate serious
-	// saturation. Skip a costly intermediate encoder/decoder restart.
-	if c.sample(now, c.remote || blocked >= 3) {
-		if c.level == 1 && blocked >= 3 {
+	// With a tight queue, blocking writes can stall the encoder long
+	// before any individual record reaches 85 ms. Require queued work
+	// as well as high utilization before forcing a reduction. Leave
+	// headroom for the next tier before trying to increase the rate.
+	load := min(1, float64(busy)/float64(interval))
+	c.writeLoad += (load - c.writeLoad) / 8
+	if c.level > 0 && c.writeLoad >= 0.5 {
+		c.lastBad = now
+	}
+	saturated := blocked >= 3 || load >= 0.8 && len(r.vq.pending) > 1
+	if c.sample(now, c.remote || saturated) {
+		if c.level == 1 && saturated {
 			c.level = 2
 		}
 		r.rebalance()
