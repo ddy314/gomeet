@@ -11,14 +11,16 @@
 - 单独统计写入网络花费的时间，排除本机限速等待。若视频写入占用一个检测周期的 80% 以上，且队列中还有多条待发记录，按严重积压处理。平滑后的写入占比仍达一半时暂缓升档。
 - 有足够余量并稳定六秒后尝试升一档，单次丢包不会重新开始计时。若升档后三秒内又出现持续拥塞，下次等待时间加倍，最长 24 秒。升档稳定后三秒解除退避。重建编码器时可能短暂停帧。
 
-两人会议选择「精细」时，按下表限制屏幕视频。保留源画面宽高比，帧率和码率是编码目标，静止桌面的实际输出可能更低。多人会议仍使用按接收人数分配的上限。
+屏幕共享固定使用所选的分辨率上限。网络拥塞和会议人数都只影响帧率和码率。按观看人数限制每路码率时，同步减少帧数，保持每帧平均的目标比特数至少与原档位相同。H.264 会根据内容和帧类型分配实际比特，快速滚动时仍可能出现压缩痕迹。摄像头单独调整分辨率。
 
-| 状态 | 分辨率上限 | 帧/秒 | 视频码率 |
-| --- | --- | --- | --- |
-| 正常 | 2560 × 1440 | 60 | 6.2 Mbps |
-| 一级 | 2560 × 1440 | 30 | 4 Mbps |
-| 二级 | 1920 × 1080 | 20 | 2 Mbps |
-| 三级 | 1280 × 720 | 12 | 0.72 Mbps |
+两人会议选择「精细」时，画面保留源宽高比。由于关键帧需要描述整个桌面，重度拥塞时单独给编码器留出刷新画面所需的空间。发送队列仍按传输预算限速，并为协议开销和突发留出余量。写入跟不上时采集端丢弃过时的原始帧。静止桌面的实际帧率和码率可能更低。
+
+| 状态 | 分辨率上限 | 帧/秒 | 编码目标 | 传输预算 |
+| --- | --- | --- | --- | --- |
+| 正常 | 2560 × 1440 | 60 | 6.2 Mbps | 6.2 Mbps |
+| 一级 | 2560 × 1440 | 30 | 4 Mbps | 4 Mbps |
+| 二级 | 2560 × 1440 | 15 | 2 Mbps | 2 Mbps |
+| 三级 | 2560 × 1440 | 6 | 2 Mbps | 0.72 Mbps |
 
 ## 丢包与跨路径乱序
 
@@ -28,7 +30,7 @@
 4. 若桌面停在最后一帧，发送端在空闲约 45 毫秒后尝试一次尾序号通知，帮助发现丢掉的最后一条记录。通知本身也可能丢失。
 5. 补发超时、RTP 不连续、拼帧失败或直接显示回退时，接收端请求新的关键帧。发送端按轨合并多位观看者的请求，间隔至少 350 毫秒。支持在线控制的编码器直接请求 IDR，其他实现可能重启编码器。长时间断网、上游不再提供画面或持续拥塞时仍可能冻屏。
 
-## 北京中继测量
+## 固定分辨率前的北京中继测量
 
 同一台 Linux 电脑上运行两端合成客户端，经同一台北京中继互通。旧版为 `cd077d2`，新版同时更换媒体和网络实现。每项每版本取一轮 10 秒，先测新版再测旧版。视频延迟计至接收端读出帧号，语音从发包计至对端解码，不含物理设备和显示。网络会波动，结果仅描述这一轮。
 
@@ -47,7 +49,7 @@
 
 清空命令搜索路径并指定 OpenH264 和软件解码后，另用北京中继验证了共享与摄像头并发、停止共享后继续通话、两路独立音量和 16:10 画面。1080p 合成移动图案在 3 秒稳态内读到 180 张新画面。这项测试不含真实桌面采集和显示器刷新。
 
-## 本地测量
+## 固定分辨率前的本地测量
 
 使用 Linux 上两个合成终端和独立回环中继。为单独观察传输改动，基线为 `cd077d2`，对照版本只引入网络、发布端控制和对应测试改动。两边统一用 CLI、libx264 和 CPU 解码。每轮观测 10 秒，视频从合成图像提交计至接收端读到帧号，语音从发包计至对端解码。结果不包含实体设备、显示刷新和跨公网延迟。
 
@@ -69,7 +71,7 @@
 在仓库根目录执行。第二项只启动回环中继。为复测旧版，可把当前的 `network_probe_test.go` 单独放入旧版代码树。
 
 ```sh
-go test -race -count=1 -run 'DetailDelayStep|DetailLossAndRecovery|FailedQualityProbe|VideoBacklogBudget|VideoWriterHeadroom|VideoRepair|FastFeedback|SlowFeedback|FECRecoverable|VideoShards|DatagramOrdering' ./internal/meeting
+go test -race -count=1 -run 'FixedScreenResolution|DetailDelayStep|DetailLossAndRecovery|FailedQualityProbe|VideoBacklogBudget|VideoWriterHeadroom|VideoRepair|FastFeedback|SlowFeedback|FECRecoverable|VideoShards|DatagramOrdering' ./internal/meeting
 GOMEET_MEDIA=cli GOMEET_VIDEO_ENCODER=libx264 GOMEET_VIDEO_DECODER=software \
   GOMEET_NETWORK_TRACE=1 go test -count=1 -v -timeout 90s -run '^TestLocalNetworkTrace$' ./internal/meeting
 ```

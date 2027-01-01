@@ -162,9 +162,6 @@ func TestCongestionHysteresis(t *testing.T) {
 				if v.Width > prior.Width || v.Height > prior.Height || v.FPS > prior.FPS || v.Bitrate > prior.Bitrate {
 					t.Fatalf("non-monotonic limit %v -> %v", prior, v)
 				}
-				if kind == screen && n == 1 && level < 3 && v.FPS != 60 {
-					t.Fatal("reduced fps before resolution")
-				}
 				prior = v
 			}
 		}
@@ -231,9 +228,12 @@ func TestDetailLossAndRecovery(t *testing.T) {
 		r.checkPaths(now)
 		o := src.opts
 		seen[r.control.level] = true
-		want := [4][3]int{{1440, 60, 6200000}, {1440, 30, 4000000}, {1080, 20, 2000000}, {720, 12, 720000}}
+		want := [4][3]int{{1440, 60, 6200000}, {1440, 30, 4000000}, {1440, 15, 2000000}, {1440, 6, 2000000}}
 		if [3]int{o.Height, o.FPS, o.Bitrate} != want[r.control.level] {
 			t.Fatalf("tier %d: %+v", r.control.level, o)
+		}
+		if r.control.level == 3 && r.vq.bytes.Limit() != 160000 {
+			t.Fatal("encoder refresh budget leaked into network pacer", r.vq.bytes.Limit())
 		}
 		if i == 31 && r.control.level != 3 {
 			t.Fatal("failed to cut rate during sustained loss")
@@ -242,10 +242,36 @@ func TestDetailLossAndRecovery(t *testing.T) {
 	if seen != [4]bool{true, true, true, true} || r.control.level != 0 {
 		t.Fatal("missing tier or stuck at reduced quality", seen, src.opts)
 	}
-	for n := 2; n < MaxMembers; n++ {
-		for level := range 4 {
-			if adapt(options(screen, HighDetail, n, false), level) != adapt(options(screen, FullHD, n, false), level) {
-				t.Fatalf("detail bypassed room budget (%d viewers, tier %d)", n, level)
+}
+
+// Exercise every combination of fan-out, simultaneous camera and path
+// pressure. A fixed canvas alone is insufficient if each frame gets fewer
+// bits as the room fills up.
+func TestFixedScreenResolution(t *testing.T) {
+	for _, quality := range []Quality{Smooth, FullHD, HighDetail} {
+		base := options(screen, quality, 1, false)
+		for _, both := range []bool{false, true} {
+			for n := 1; n < MaxMembers; n++ {
+				room := options(screen, quality, n, both)
+				budget := [...]int{0, base.Bitrate, 1550000, 600000, 320000, 320000}[n]
+				if both && n >= 4 {
+					budget = 180000
+				}
+				prev := base
+				for level := range 4 {
+					got := adapt(room, level)
+					if got.Width != base.Width || got.Height != base.Height ||
+						got.FPS <= 0 || got.FPS > prev.FPS || got.Bitrate > min(budget, prev.Bitrate) ||
+						got.Bitrate*base.FPS < base.Bitrate*got.FPS {
+						t.Fatalf("quality=%d viewers=%d camera=%t level=%d: base=%+v prev=%+v got=%+v", quality, n, both, level, base, prev, got)
+					}
+					enc := encoderOptions(got)
+					if enc.Width != base.Width || enc.Height != base.Height || enc.FPS != got.FPS ||
+						enc.Bitrate < got.Bitrate || enc.Bitrate > 3*got.Bitrate {
+						t.Fatalf("invalid screen encoder settings: path=%+v encoder=%+v", got, enc)
+					}
+					prev = got
+				}
 			}
 		}
 	}

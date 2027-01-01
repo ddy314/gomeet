@@ -164,7 +164,7 @@ func (r *room) consumeReport(p *peer, b []byte, now time.Time) {
 		r.vq.protect(now)
 	}
 	// A delay shift or sparse video expiry alone can justify trimming the
-	// rate once, but never a cascade to the lowest resolution. Old peers
+	// rate once, but never a cascade to the lowest frame rate. Old peers
 	// may report every packet as late for up to 30 seconds after a shift.
 	if voicePressure || missing >= 2 || repeatedLoss {
 		r.control.remote = true
@@ -278,24 +278,55 @@ func (r *room) checkPaths(now time.Time) {
 	c.remote, c.caution = false, false
 }
 
-// Apply these ceilings after the quality choice and the room fan-out cap.
+// Reserve at least the nominal average bits per frame. Reducing bitrate
+// alone at fixed dimensions can smear text just as much as downscaling.
+func limitScreen(o vcodec.Options, budget int) vcodec.Options {
+	if budget < o.Bitrate {
+		budget = max(budget, (o.Bitrate+o.FPS-1)/o.FPS)
+		o.FPS = o.FPS * budget / o.Bitrate
+		o.Bitrate = budget
+	}
+	return o
+}
+
+// Congestion and room size share the same screen policy. Only the camera
+// may change dimensions while live.
 func adapt(o vcodec.Options, level int) vcodec.Options {
 	if level == 0 {
 		return o
 	}
-	type ceiling struct{ w, h, fps, rate int }
-	tier := [...]ceiling{{}, {1600, 900, 60, 2700000}, {1280, 720, 60, 1500000}, {960, 540, 30, 720000}}[level]
-	if !o.Camera && o.Height == 1440 {
-		// One viewer, HighDetail. Spend the limited bits on legible text
-		// before motion. Keep the same emergency bitrate as the other modes.
-		tier = [...]ceiling{{}, {2560, 1440, 30, 4000000}, {1920, 1080, 20, 2000000}, {1280, 720, 12, 720000}}[level]
-	}
+	budget := o.Bitrate * (100 - 18*level) / 100
 	if o.Camera {
-		tier.w, tier.h, tier.fps, tier.rate = 640, 360, 24, 600000/level
+		o.Width, o.Height = min(o.Width, 640), min(o.Height, 360)
+		o.FPS = min(o.FPS, 24)
+		o.Bitrate = min(budget, 600000/level)
+		return o
 	}
-	o.Width = min(o.Width, tier.w)
-	o.Height = min(o.Height, tier.h)
-	o.FPS = min(o.FPS, tier.fps)
-	o.Bitrate = min(o.Bitrate, tier.rate, o.Bitrate*(100-18*level)/100)
+	rate := [...]int{0, 2700000, 1500000, 720000}[level]
+	if o.Height == 1440 {
+		rate = [...]int{0, 4000000, 2000000, 720000}[level]
+	}
+	o = limitScreen(o, min(budget, rate))
+	if o.Height == 1440 {
+		o.FPS = min(o.FPS, [...]int{0, 30, 15, 6}[level])
+	}
+	return o
+}
+
+// A keyframe must encode the whole desktop even when only the cursor
+// moved. Give the codec room for one detailed refresh without raising the
+// transport budget. The bounded writer stalls the encoder, so capture can
+// discard stale input frames. Bound the excess for large meetings.
+func encoderOptions(o vcodec.Options) vcodec.Options {
+	if !o.Camera {
+		ideal := 720000
+		switch o.Height {
+		case 1080:
+			ideal = 1200000
+		case 1440:
+			ideal = 2000000
+		}
+		o.Bitrate = max(o.Bitrate, min(ideal, 3*o.Bitrate))
+	}
 	return o
 }

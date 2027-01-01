@@ -208,7 +208,7 @@ func (v *publisher) screenStats(now time.Time) ScreenStats {
 	o := v.opts
 	if v.measured.IsZero() || v.stats.MaxHeight != o.Height || v.stats.MaxFPS != o.FPS {
 		base := options(screen, v.quality, 1, false)
-		v.stats = ScreenStats{MaxHeight: o.Height, MaxFPS: o.FPS, Reduced: o.Height < base.Height || o.FPS < base.FPS}
+		v.stats = ScreenStats{MaxHeight: o.Height, MaxFPS: o.FPS, Reduced: o.FPS < base.FPS}
 		v.frames.Store(0)
 		v.bytes.Store(0)
 		v.measured = now
@@ -234,41 +234,50 @@ func options(kind int, q Quality, peers int, both bool) vcodec.Options {
 			o.Width, o.Height, o.FPS, o.Bitrate = 640, 360, 20, 540000
 		}
 	}
-	// The server accounts for the encrypted copy to each receiver.
-	// Reduce rate and resolution with fan-out rather than queueing seconds.
-	if peers >= 2 {
-		if kind == screen {
-			o.Width, o.Height, o.FPS = 1280, 720, 30
-		}
-		o.Bitrate = min(o.Bitrate, 3100000/peers)
-	}
-	if peers >= 3 {
-		o.FPS = min(o.FPS, 15)
-		o.Bitrate = min(o.Bitrate, 1800000/peers)
-	}
-	if peers >= 4 {
-		o.Width, o.Height, o.FPS = 640, 360, 10
-		o.Bitrate = 320000
+	// Every viewer receives an encrypted copy. Keep the selected desktop
+	// dimensions even when viewers join or the presenter enables a camera.
+	budget := o.Bitrate
+	switch {
+	case peers >= 4:
+		budget = 320000
 		if both {
-			o.FPS, o.Bitrate = 6, 180000
+			budget = 180000
 		}
+	case peers == 3:
+		budget = 1800000 / peers
+	case peers == 2:
+		budget = 3100000 / peers
+	}
+	if kind == screen {
+		return limitScreen(o, budget)
+	}
+	o.Bitrate = min(o.Bitrate, budget)
+	if peers >= 4 {
+		o.FPS = 10
+		if both {
+			o.FPS = 6
+		}
+	} else if peers == 3 {
+		o.FPS = 15
 	}
 	return o
 }
 
-func (v *publisher) resize(peers int, both bool, level int) {
-	next := adapt(options(v.kind, v.quality, peers, both), level)
+func (v *publisher) resize(peers int, both bool, level int) int {
+	path := adapt(options(v.kind, v.quality, peers, both), level)
+	next := encoderOptions(path)
 	if next == v.opts {
-		return
+		return path.Bitrate
 	}
 	previous := v.opts
 	v.opts = next
 	v.fps.Store(int32(next.FPS))
 	previous.Bitrate = next.Bitrate
 	if previous == next && v.control.Load().Apply(vcodec.Update{Bitrate: next.Bitrate}) {
-		return
+		return path.Bitrate
 	}
 	v.replaceEncoder(next)
+	return path.Bitrate
 }
 
 func (v *publisher) requestIDR() {

@@ -57,7 +57,7 @@ func TestShareUI(t *testing.T) {
 	tt.Frame()
 	tt.Advance(time.Second)
 	shot(t, tt, "sending")
-	if !tt.HasText("停止共享") || !tt.HasText("共享电脑音频") || !tt.HasText("已降档 · 上限 1440p / 30 帧　编码 28 帧/秒 · 2.41 Mbps") {
+	if !tt.HasText("停止共享") || !tt.HasText("共享电脑音频") || !tt.HasText("已降帧 · 上限 1440p / 30 帧　编码 28 帧/秒 · 2.41 Mbps") {
 		t.Fatal(tt.Texts())
 	}
 	recovered := sharing

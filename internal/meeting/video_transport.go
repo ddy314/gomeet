@@ -338,8 +338,8 @@ func (r *room) rebalance() {
 	total := 0
 	for _, v := range r.sources {
 		if v != nil {
-			v.resize(count, r.sources[0] != nil && r.sources[1] != nil, r.control.level)
-			total += v.opts.Bitrate * count
+			budget := v.resize(count, r.sources[camera] != nil && r.sources[screen] != nil, r.control.level)
+			total += budget * count
 		}
 	}
 	// Leave headroom for SRTP, IDRs and rate-control excursions. QUIC still

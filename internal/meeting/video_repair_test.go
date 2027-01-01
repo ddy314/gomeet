@@ -332,8 +332,9 @@ func TestFastFeedbackSevereBacklog(t *testing.T) {
 		r.vq.pressure.Add(3)
 		r.checkPaths(now.Add(time.Duration(i) * reportPeriod))
 	}
-	if r.control.level != 2 || r.sources[screen].opts.FPS != 60 {
-		t.Fatal("sustained local queue survived two feedback periods or lowered fps too early")
+	o := r.sources[screen].opts
+	if r.control.level != 2 || o.Width != 1920 || o.Height != 1080 || o.FPS != 19 {
+		t.Fatal("backlog must reduce frame rate at fixed resolution", r.control.level, o)
 	}
 }
 
