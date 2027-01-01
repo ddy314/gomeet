@@ -71,7 +71,7 @@ func TestMixAndDisable(t *testing.T) {
 	closed := false
 	m := mixer{feeds: map[*speaker]*audiocapture.RingBuffer{new(speaker): a, new(speaker): b}, stop: func() { closed = true }}
 	var buf [20]byte
-	m.render(nil, buf[:], nil, 5)
+	m.render(buf[:])
 	for i, want := range []float32{.5, 1, -1, .1, 0} {
 		got := math.Float32frombits(binary.LittleEndian.Uint32(buf[i*4:]))
 		if got != want {
@@ -104,7 +104,7 @@ func TestLevels(t *testing.T) {
 		}
 		feed.Write([]float32{.25})
 		var out [4]byte
-		m.render(nil, out[:], nil, 1)
+		m.render(out[:])
 		if got := math.Float32frombits(binary.LittleEndian.Uint32(out[:])); got != tc.speaker {
 			t.Fatal("output", tc, got)
 		}
@@ -150,7 +150,7 @@ func TestReceiveMix(t *testing.T) {
 		s.SetLevels(Levels{Output: AtPercent(test.master), Voices: AtPercent(test.v), Shared: AtPercent(test.c)})
 		speech.Write([]float32{.125, 0, .125})
 		sound.Write([]float32{0, .25, .25})
-		s.mixer.render(nil, out[:], nil, 3)
+		s.mixer.render(out[:])
 		for j, want := range test.want {
 			if got := math.Float32frombits(binary.LittleEndian.Uint32(out[4*j:])); got != want {
 				t.Fatalf("%+v at %d: %g", test, j, got)
