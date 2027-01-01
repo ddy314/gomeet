@@ -152,11 +152,11 @@ struct Desktop {
         config = preset.presetCfg;
         config.version = NV_ENC_CONFIG_VER;
         config.frameIntervalP = 1;
-        config.gopLength = fps;
+        config.gopLength = fps < 3 ? 6 : 2 * fps;
         auto& avc = config.encodeCodecConfig.h264Config;
         avc.repeatSPSPPS = 1;
         avc.outputAUD = 1;
-        avc.idrPeriod = fps;
+        avc.idrPeriod = config.gopLength;
         auto& rc = config.rcParams;
         rc.rateControlMode = NV_ENC_PARAMS_RC_VBR;
         rc.averageBitRate = rc.maxBitRate = rate;

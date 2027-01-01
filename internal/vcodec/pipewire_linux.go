@@ -140,13 +140,13 @@ func (e *PipeWireEncoder) pipe(ctx context.Context, o Options, node uint32, mode
 		if mode == "gl" {
 			timeout = 1100 * time.Millisecond
 		}
-		return e.native.run(ctx, src, o, mode, min(20, o.FPS), timeout, emit)
+		return e.native.run(ctx, src, o, mode, o.gop(), timeout, emit)
 	}
 	child, cancel := context.WithCancel(ctx)
 	defer cancel()
 	args := []string{"-q", "pipewiresrc", "fd=3", fmt.Sprintf("path=%d", node), "do-timestamp=true", "keepalive-time=100",
 		"!", "queue", "max-size-buffers=2", "max-size-time=0", "max-size-bytes=0", "leaky=downstream", "!"}
-	args = append(args, gstEncoder(o, mode, min(20, o.FPS), e.multipart)...)
+	args = append(args, gstEncoder(o, mode, o.gop(), e.multipart)...)
 	cmd := exec.CommandContext(child, e.path, args...)
 	cmd.ExtraFiles = []*os.File{fd}
 	out, err := cmd.StdoutPipe()

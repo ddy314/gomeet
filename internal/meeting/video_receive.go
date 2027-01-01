@@ -5,6 +5,7 @@ import (
 	"context"
 	"image"
 	"sync/atomic"
+	"time"
 
 	"github.com/ddy314/gomeet/internal/vcodec"
 	"github.com/pion/rtp"
@@ -15,6 +16,7 @@ import (
 // Picture retains a single immutable image. The UI samples at its own refresh
 // rate rather than posting a layout update for every decoded frame.
 type Picture struct {
+	meter     screenMeter
 	latest    atomic.Pointer[image.RGBA]
 	nv12      atomic.Pointer[vcodec.NV12]
 	yuv       atomic.Pointer[image.YCbCr]
@@ -48,7 +50,12 @@ func (p *Picture) AcquireNV12() *vcodec.NV12 {
 	}
 }
 
-func (p *Picture) setNV12(f *vcodec.NV12) { p.nv12.Swap(f).Release() }
+func (p *Picture) setNV12(f *vcodec.NV12) {
+	if f != nil {
+		p.meter.decoded()
+	}
+	p.nv12.Swap(f).Release()
+}
 func (p *Picture) YUV() *image.YCbCr {
 	if f := p.AcquireNV12(); f != nil {
 		defer f.Release()
@@ -66,9 +73,11 @@ func newDecoder(parent context.Context) *Picture {
 
 func (p *Picture) decode() {
 	err := vcodec.DecodeVideo(p.ctx, p.input, p.setNV12, func(img *image.YCbCr) {
+		p.meter.decoded()
 		p.yuv.Store(img)
 		p.setNV12(nil)
 	}, func(img *image.RGBA) {
+		p.meter.decoded()
 		p.latest.Store(img)
 		p.yuv.Store(nil)
 		p.setNV12(nil)
@@ -98,7 +107,16 @@ func keyUnit(unit []byte) bool {
 
 // AttachTexture runs one native player per visible camera or screen.
 func (p *Picture) AttachTexture(surface func(*vcodec.Surface) bool, ended func()) func() {
-	helper := vcodec.NewTexturePresenter(p.ctx, surface)
+	if surface == nil {
+		return nil
+	}
+	helper := vcodec.NewTexturePresenter(p.ctx, func(s *vcodec.Surface) bool {
+		if !surface(s) {
+			return false
+		}
+		p.meter.decoded()
+		return true
+	})
 	if helper == nil {
 		return nil
 	}
@@ -290,6 +308,9 @@ func readVideo(t *webrtc.TrackRemote, dest *atomic.Pointer[Picture], needIDR *at
 		}
 		if len(data) > 0 {
 			pic.push(data)
+			if !pic.needKey {
+				pic.meter.marker.Store(mark(packet.Timestamp, time.Now()))
+			}
 		}
 		// Also catch RTP losses after relay delivery (link queue, SRTP or
 		// local decode backpressure). A good IDR clears a pending request.

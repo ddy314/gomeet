@@ -28,6 +28,7 @@ type Participant struct {
 	Member
 	Speaking      bool
 	Status        string
+	Link          LinkStats
 	Camera        *Picture
 	Screen        *Picture
 	ScreenStats   ScreenStats // local encoder only
@@ -182,7 +183,7 @@ func (r *room) publish() {
 		if p.audioStalled(time.Now(), status == Connected) && state.Warning == "" && !r.audio.Disabled {
 			state.Warning = p.Name + " 的语音数据已中断，请对方检查麦克风或网络。"
 		}
-		state.Others = append(state.Others, Participant{Member: p.Member, Speaking: !p.Muted && p.meter.active(), Status: status, Camera: p.video[camera].Load(), Screen: p.video[screen].Load(), ComputerSound: p.computer.Load() != nil})
+		state.Others = append(state.Others, Participant{Member: p.Member, Speaking: !p.Muted && p.meter.active(), Status: status, Link: p.diagnostics.stats, Camera: p.video[camera].Load(), Screen: p.video[screen].Load(), ComputerSound: p.computer.Load() != nil})
 	}
 	slices.SortFunc(state.Others, func(a, b Participant) int { return strings.Compare(a.ID, b.ID) })
 	r.mixer.update(r.audio)
@@ -339,6 +340,7 @@ func (r *room) loop() error {
 			r.checkPaths(now)
 			continue
 		case now := <-ticker.C:
+			r.sampleLinks(time.Now())
 			for _, p := range r.peers {
 				if !p.failed && p.updates.pending != nil && !now.Before(p.updates.retry) {
 					r.sendVideoUpdate(p, now)

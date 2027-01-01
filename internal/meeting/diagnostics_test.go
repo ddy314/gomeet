@@ -1,0 +1,76 @@
+package meeting
+
+import (
+	"testing"
+	"time"
+
+	"github.com/ddy314/gomeet/internal/vcodec"
+	"golang.org/x/time/rate"
+)
+
+func TestLinkReport(t *testing.T) {
+	a, pa := repairRoom()
+	b, pb := repairRoom()
+	a.peers = map[string]*peer{"viewer": pa}
+	b.peers = map[string]*peer{"presenter": pb}
+	a.sources[screen] = &publisher{kind: screen, stats: ScreenStats{FPS: 60, Kbps: 5000, BlockMS: 28}}
+	b.sources[screen] = nil
+	pa.video[screen].Store(nil)
+	pic := pb.video[screen].Load()
+	start := videoEpoch.Add((1<<32 - 540) * time.Millisecond)
+	// A legacy peer must not receive the extra message.
+	a.sampleLinks(start)
+	if len(a.media) != 0 {
+		t.Fatal("sent an unnegotiated measurement")
+	}
+	pa.diagnostics.enabled = true
+	pb.diagnostics.enabled = true
+	b.sampleLinks(start)
+	<-b.media
+	const stamp = 0xfedc1234
+	a.video[screen].sent[30].Store(mark(stamp, start.Add(500*time.Millisecond)))
+	pic.meter.marker.Store(mark(stamp, start.Add(563*time.Millisecond)))
+	pic.meter.frames.Add(57)
+	pic.meter.peak.Store(112)
+	b.sampleLinks(start.Add(time.Second))
+	report := (<-b.media).Packet
+	for n := range len(report) {
+		a.receiveStats(pa, report[:n], start)
+	}
+	if pa.diagnostics.stats.Remote {
+		t.Fatal("short report accepted")
+	}
+	a.receiveStats(pa, report, start.Add(1025*time.Millisecond))
+	st := pa.diagnostics.stats
+	if st.FrameRTT != 88 || st.ReceiveFPS != 57 || st.GapMS != 112 {
+		t.Fatal(st)
+	}
+	a.sampleLinks(start.Add(1100 * time.Millisecond))
+	b.receiveStats(pb, (<-a.media).Packet, start.Add(1120*time.Millisecond))
+	if st := pb.diagnostics.stats; st.FrameRTT != 88 || st.SendFPS != 60 || st.BlockMS != 28 {
+		t.Fatal(st)
+	}
+	a.sampleLinks(start.Add(7 * time.Second))
+	if st := pa.diagnostics.stats; st.Remote || st.ReceiveFPS != 0 || st.FrameRTT != 0 {
+		t.Fatal("stale report", st)
+	}
+	a.sources[screen] = nil
+	a.sampleLinks(start.Add(8 * time.Second))
+	if pa.diagnostics.stats != (LinkStats{}) {
+		t.Fatal("stats survived stop")
+	}
+}
+
+func TestDesktopBurstBounds(t *testing.T) {
+	r, _ := repairRoom()
+	r.sources[screen] = &publisher{kind: screen, quality: HighDetail, adjust: make(chan vcodec.Options, 1)}
+	r.rebalance()
+	if r.vq.pace.Burst() != 40 || r.vq.bytes.Burst() != 144000 || r.vq.pace.Limit() != 295 || r.vq.bytes.Limit() != rate.Limit(6200000*13/80) {
+		t.Fatal("unexpected healthy budget")
+	}
+	r.control.level = 1
+	r.rebalance()
+	if r.vq.pace.Burst() != 18 || r.vq.bytes.Burst() != 32000 {
+		t.Fatal("did not return to constrained burst limits")
+	}
+}

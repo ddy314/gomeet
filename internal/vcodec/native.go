@@ -239,7 +239,7 @@ func (a *mediaAPI) encodeFrames(ctx context.Context, o Options, frames <-chan *i
 				skipped = 0
 			}
 			var key int32
-			if force || time.Since(idr) >= time.Second {
+			if force || time.Since(idr) >= time.Duration(o.keyInterval())*time.Second {
 				key = 1
 			}
 			n := a.encode(handle, &last.Pix[0], int32(w), int32(h), int32(last.Stride), int32(o.Bitrate), key, &buf[0], int32(len(buf)))
@@ -259,13 +259,17 @@ func (a *mediaAPI) encodeFrames(ctx context.Context, o Options, frames <-chan *i
 				} else {
 					unit = bytes.Clone(unit)
 				}
-				if independentUnit(unit) {
+				refresh := independentUnit(unit)
+				if refresh {
 					force = false
-					idr = time.Now()
 				}
 				if !force {
 					skipped = 0
 					emit(unit)
+					// A slow send must not immediately force another refresh.
+					if refresh {
+						idr = time.Now()
+					}
 					break
 				}
 			}

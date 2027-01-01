@@ -345,6 +345,15 @@ func (r *room) rebalance() {
 	// Leave headroom for SRTP, IDRs and rate-control excursions. QUIC still
 	// controls the actual connection. The byte budget only paces video.
 	r.vq.bytes.SetLimit(rate.Limit(max(160000, total*13/80)))
+	// Let a single healthy desktop stream use idle tokens for one IDR.
+	// Stay below the relay's 64-record queue and keep the long-term
+	// packet and byte limits. Constrained paths retain the smaller burst.
+	packets, bytes := 18, 32000
+	if count == 1 && r.sources[screen] != nil && r.control.level == 0 {
+		packets, bytes = 40, min(144000, total/40)
+	}
+	r.vq.pace.SetBurst(packets)
+	r.vq.bytes.SetBurst(bytes)
 }
 
 // In larger meetings aggregate only the independent computer audio track.

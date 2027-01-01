@@ -95,10 +95,11 @@ func TestRoundTripResize(t *testing.T) {
 	o := Options{Width: 320, Height: 180, FPS: 2, Bitrate: 1000000, Encoder: "libx264"}
 	// Test a non-contiguous subimage followed by an ultrawide input.
 	frame := redImage(200, 160).SubImage(image.Rect(4, 6, 132, 134)).(*image.RGBA)
-	input := make(chan *image.RGBA, 4)
-	input <- frame
-	input <- frame
-	input <- frame
+	const gop = 6 // minimum screen GOP at 2 fps
+	input := make(chan *image.RGBA, gop+2)
+	for range gop + 1 {
+		input <- frame
+	}
 	input <- redImage(5120, 1440)
 	close(input)
 	var units [][]byte
@@ -106,10 +107,10 @@ func TestRoundTripResize(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(units) != 4 || !validProbe(bytes.Join(units[:3], nil)) {
-		t.Fatalf("expected four frames and repeated headers, got %d", len(units))
+	if len(units) != gop+2 || !independentUnit(units[0]) || !independentUnit(units[gop]) {
+		t.Fatalf("expected eight frames and repeated headers, got %d", len(units))
 	}
-	for _, start := range []int{0, 2} {
+	for _, start := range []int{0, gop} {
 		for _, yuv := range []bool{false, true} {
 			in := make(chan []byte, len(units))
 			for _, unit := range units[start:] {
@@ -119,7 +120,7 @@ func TestRoundTripResize(t *testing.T) {
 			count := start
 			check := func(img image.Image) {
 				size := image.Pt(180, 180)
-				if count == 3 {
+				if count == gop+1 {
 					size = image.Pt(320, 90)
 				}
 				red, _, _, _ := img.At(5, 5).RGBA()
@@ -133,7 +134,7 @@ func TestRoundTripResize(t *testing.T) {
 			} else {
 				err = Decode(ctx, in, func(img *image.RGBA) { check(img) })
 			}
-			if err != nil || count != 4 {
+			if err != nil || count != len(units) {
 				t.Fatalf("decoding from %d, YUV %v, got %d frames: %v", start, yuv, count-start, err)
 			}
 		}
@@ -219,8 +220,8 @@ func TestStaticRefresh(t *testing.T) {
 	case data = <-out:
 	}
 	// A static desktop arriving well below the negotiated frame rate
-	// must produce a fresh IDR for a participant joining after one second.
-	time.Sleep(1100 * time.Millisecond)
+	// must produce a fresh IDR for a participant joining after two seconds.
+	time.Sleep(2100 * time.Millisecond)
 	input <- frame
 	close(input)
 	if err := <-done; err != nil {

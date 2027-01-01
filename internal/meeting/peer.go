@@ -19,6 +19,7 @@ var voiceCodec = webrtc.RTPCodecCapability{
 }
 
 type signal struct {
+	ScreenStats bool                       `json:"screenStats1,omitempty"`
 	VideoRepair bool                       `json:"videoRepair4,omitempty"`
 	Adaptive    bool                       `json:"adaptive3,omitempty"`
 	VoiceRepair bool                       `json:"voiceRepair,omitempty"`
@@ -30,6 +31,7 @@ type signal struct {
 
 type peer struct {
 	Member
+	diagnostics  linkMeter
 	voice        voicePath
 	net          mediaPath
 	updates      videoUpdates
@@ -185,7 +187,7 @@ func (r *room) describe(p *peer, desc webrtc.SessionDescription) error {
 	if err := p.pc.SetLocalDescription(desc); err != nil {
 		return err
 	}
-	return r.send(toPeer(p.ID, signal{Description: &desc, Video: r.videoStatus(), VoiceRepair: true, VideoSync: true, Adaptive: true, VideoRepair: true}))
+	return r.send(toPeer(p.ID, signal{Description: &desc, Video: r.videoStatus(), VoiceRepair: true, VideoSync: true, Adaptive: true, VideoRepair: true, ScreenStats: true}))
 }
 
 func (r *room) negotiate(p *peer, data json.RawMessage) error {
@@ -213,6 +215,7 @@ func (r *room) negotiate(p *peer, data json.RawMessage) error {
 	if (p.offerer && d.Type != webrtc.SDPTypeAnswer) || (!p.offerer && d.Type != webrtc.SDPTypeOffer) {
 		return errors.New("意外的会话描述")
 	}
+	p.diagnostics.enabled = s.ScreenStats
 	p.voice.enabled.Store(s.VoiceRepair)
 	p.net.repair.Store(s.VideoRepair)
 	p.net.enabled.Store(s.Adaptive && s.VoiceRepair && !p.ordered)

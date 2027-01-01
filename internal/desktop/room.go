@@ -101,6 +101,7 @@ func (a *app) roomView() {
 					ui.Box().Style(s.Width(8), s.Height(8), s.Background(mint), s.Radius(4))
 					ui.Text(a.elapsed).Style(s.FontWeight(s.Medium), s.FontSize(16))
 				})
+				a.linkButton()
 				a.settingsButton()
 			})
 			// Speaking notifications must not reset a pending audio toggle.

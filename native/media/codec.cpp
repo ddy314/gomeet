@@ -97,7 +97,7 @@ struct Codec {
             p.iRCMode = RC_BITRATE_MODE;
             p.iTemporalLayerNum = 1;
             p.iSpatialLayerNum = 1;
-            p.uiIntraPeriod = fps;
+            p.uiIntraPeriod = std::max(6, 2 * fps);
             p.iMultipleThreadIdc = 4;
             p.iComplexityMode = LOW_COMPLEXITY;
             p.bEnableFrameSkip = true;
@@ -125,7 +125,7 @@ struct Codec {
         ctx->pix_fmt = static_cast<AVPixelFormat>(frame->format);
         ctx->bit_rate = ctx->rc_max_rate = rate;
         ctx->rc_buffer_size = rate / 2;
-        ctx->gop_size = fps;
+        ctx->gop_size = std::max(6, 2 * fps);
         ctx->max_b_frames = 0;
         ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
         if (mode == 1) {

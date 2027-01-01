@@ -70,7 +70,7 @@ func (a *dxgiAPI) encode(ctx context.Context, o Options, index int, size image.P
 			return errors.New("DXGI first frame timed out")
 		}
 		var key int32
-		if force || time.Since(lastKey) >= time.Second {
+		if force || time.Since(lastKey) >= time.Duration(o.keyInterval())*time.Second {
 			key = 1
 		}
 		n := a.read(h, &data[0], uint32(len(data)), rate, key)
@@ -82,14 +82,14 @@ func (a *dxgiAPI) encode(ctx context.Context, o Options, index int, size image.P
 			if key != 0 && !independentUnit(data[:n]) {
 				return errors.New("missing NVENC recovery headers")
 			}
-			if key != 0 {
-				lastKey = time.Now()
-				force = false
-			}
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
 			emit(bytes.Clone(data[:n]))
+			if key != 0 {
+				lastKey = time.Now()
+				force = false
+			}
 		}
 		var update Update
 		select {

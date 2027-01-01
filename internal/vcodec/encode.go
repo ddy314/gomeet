@@ -222,6 +222,20 @@ func (o Options) filteredArgs(scale string) []string {
 	return append([]string{"-map", "0:v:0", "-vf", scale}, o.codecArgs()...)
 }
 
+// A full desktop refresh can consume hundreds of milliseconds of uplink.
+// A viewer can request an immediate IDR after a lost reference. Keep a
+// periodic fallback for older viewers, and avoid all-intra at low FPS.
+func (o Options) keyInterval() int {
+	if o.Camera {
+		return 1
+	}
+	return 2
+}
+
+func (o Options) gop() int {
+	return max(6, o.FPS*o.keyInterval())
+}
+
 func (o Options) codecArgs() []string {
 	args := []string{"-c:v", o.Encoder}
 	args = append(args, passThrough()...)
@@ -240,7 +254,7 @@ func (o Options) codecArgs() []string {
 	// A quiet screen can arrive at a fraction of the nominal frame rate.
 	// Use wall-clock PTS in addition to the frame-count GOP limit.
 	bitrate := strconv.Itoa(o.Bitrate)
-	return append(args, "-bf", "0", "-g", strconv.Itoa(o.FPS), "-force_key_frames", "expr:if(isnan(prev_forced_t),1,gte(t,prev_forced_t+1))",
+	return append(args, "-bf", "0", "-g", strconv.Itoa(o.gop()), "-force_key_frames", fmt.Sprintf("expr:if(isnan(prev_forced_t),1,gte(t,prev_forced_t+%d))", o.keyInterval()),
 		"-b:v", bitrate, "-maxrate", bitrate, "-bufsize", strconv.Itoa(o.Bitrate/2), "-flush_packets", "1", "-f", encoderMux(), "pipe:1")
 }
 

@@ -147,6 +147,8 @@ func (r *room) prepareVideo() error {
 }
 
 type videoTrack struct {
+	sent       [128]atomic.Uint64
+	cursor     uint8
 	fast       atomic.Bool
 	track      *webrtc.TrackLocalStaticRTP
 	packetizer rtp.Packetizer
@@ -167,6 +169,10 @@ func (t *videoTrack) send(ctx context.Context, q *videoQueue, unit []byte) {
 		if !q.wait(ctx) {
 			return
 		}
+		if p.Marker {
+			t.sent[int(t.cursor)%len(t.sent)].Store(mark(p.Timestamp, now))
+			t.cursor++
+		}
 		_ = t.track.WriteRTP(p)
 	}
 }
@@ -178,28 +184,28 @@ type screenInput func(context.Context, capture.Source, int, func(*image.RGBA)) e
 // ScreenStats separates the current quality ceiling from actual H.264
 // output. Neither depends on the size of the viewer's window.
 type ScreenStats struct {
-	MaxHeight, MaxFPS int
-	Reduced           bool
-	FPS, Kbps         int
+	MaxHeight, MaxFPS  int
+	Reduced            bool
+	FPS, Kbps, BlockMS int
 }
 
 type publisher struct {
-	kind          int
-	src           capture.Source
-	quality       Quality
-	sound         bool // pending permission, owned by the room loop
-	pic           *Picture
-	ctx           context.Context
-	cancel        context.CancelFunc
-	adjust        chan vcodec.Options
-	control       atomic.Pointer[vcodec.Control]
-	lastKey       time.Time
-	opts          vcodec.Options
-	live          atomic.Bool
-	fps           atomic.Int32
-	frames, bytes atomic.Int64
-	measured      time.Time
-	stats         ScreenStats
+	kind                   int
+	src                    capture.Source
+	quality                Quality
+	sound                  bool // pending permission, owned by the room loop
+	pic                    *Picture
+	ctx                    context.Context
+	cancel                 context.CancelFunc
+	adjust                 chan vcodec.Options
+	control                atomic.Pointer[vcodec.Control]
+	lastKey                time.Time
+	opts                   vcodec.Options
+	live                   atomic.Bool
+	fps                    atomic.Int32
+	frames, bytes, blocked atomic.Int64
+	measured               time.Time
+	stats                  ScreenStats
 }
 
 // Sample once per second on the room loop. A static desktop may emit few
@@ -211,9 +217,11 @@ func (v *publisher) screenStats(now time.Time) ScreenStats {
 		v.stats = ScreenStats{MaxHeight: o.Height, MaxFPS: o.FPS, Reduced: o.FPS < base.FPS}
 		v.frames.Store(0)
 		v.bytes.Store(0)
+		v.blocked.Store(0)
 		v.measured = now
 	} else if elapsed := now.Sub(v.measured); elapsed >= time.Second {
 		v.stats.FPS = int(float64(v.frames.Swap(0))/elapsed.Seconds() + 0.5)
+		v.stats.BlockMS = int(v.blocked.Swap(0))
 		v.stats.Kbps = int(float64(v.bytes.Swap(0))*8/1000/elapsed.Seconds() + 0.5)
 		v.measured = now
 	}
@@ -468,7 +476,14 @@ outer:
 						v.frames.Add(1)
 						v.bytes.Add(int64(len(unit)))
 					}
+					start := time.Now()
 					r.video[v.kind].send(child, &r.vq, unit)
+					if v.kind == screen {
+						ms := time.Since(start).Milliseconds()
+						if ms > v.blocked.Load() {
+							v.blocked.Store(ms)
+						}
+					}
 				}
 				// Resize waits for this worker before the next one starts.
 				if direct != nil && frames == nil {

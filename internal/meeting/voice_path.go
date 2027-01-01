@@ -291,6 +291,10 @@ func (r *room) repairMedia(p *peer, data []byte, epoch uint64) {
 }
 
 func (r *room) receiveMedia(p *peer, packet []byte) {
+	if len(packet) >= 4 && string(packet[:4]) == statsTag {
+		r.receiveStats(p, packet, time.Now())
+		return
+	}
 	if p.net.enabled.Load() && len(packet) >= 4 {
 		now := time.Now()
 		switch string(packet[:4]) {
