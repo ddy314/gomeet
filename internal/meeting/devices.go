@@ -224,7 +224,7 @@ type mixer struct {
 
 	// Owned by the room loop. A pending open or close must not block
 	// the room, and only one device worker may run at a time.
-	open       func(ma.DeviceType, string, ma.DeviceCallbacks) (func(), error)
+	playOutput func(string, <-chan struct{}, func([]byte)) error
 	stop       func()
 	deviceDone chan struct{}
 	started    time.Time
@@ -276,7 +276,7 @@ func queuePlayback(feed *audiocapture.RingBuffer, pcm []float32, prime bool) {
 	feed.Write(pcm)
 }
 
-func (m *mixer) render(_ *ma.Device, out, _ []byte, _ uint32) {
+func (m *mixer) render(out []byte) {
 	if m.lastRender.Swap(time.Now().UnixMilli()) == 0 {
 		select {
 		case m.wake <- struct{}{}:
@@ -324,9 +324,9 @@ func (m *mixer) render(_ *ma.Device, out, _ []byte, _ uint32) {
 // Device setup and teardown may wait on an unresponsive audio server.
 // Cancellation immediately disconnects old callbacks from the live mixer.
 func (m *mixer) startOutput(id string) {
-	open := m.open
-	if open == nil {
-		open = openDevice
+	play := m.playOutput
+	if play == nil {
+		play = playOutput
 	}
 	quit, done := make(chan struct{}), make(chan struct{})
 	m.stop = func() { close(quit); m.echo.Reset() }
@@ -341,18 +341,15 @@ func (m *mixer) startOutput(id string) {
 			default:
 			}
 		}()
-		stop, err := open(ma.DeviceTypePlayback, id, ma.DeviceCallbacks{Data: func(d *ma.Device, out, in []byte, frames uint32) {
+		// Returning before cancellation signals a failed or lost output.
+		play(id, quit, func(out []byte) {
 			select {
 			case <-quit:
 				clear(out)
 			default:
-				m.render(d, out, in, frames)
+				m.render(out)
 			}
-		}})
-		if err == nil {
-			<-quit
-			stop()
-		}
+		})
 	}()
 }
 

@@ -30,7 +30,7 @@ func TestReceiveBoost(t *testing.T) {
 		v.Write([]float32{speech})
 		c.Write([]float32{sound})
 		var pcm [4]byte
-		s.mixer.render(nil, pcm[:], nil, 1)
+		s.mixer.render(pcm[:])
 		return math.Float32frombits(binary.LittleEndian.Uint32(pcm[:]))
 	}
 	for _, x := range []float32{.25, .5, .75, .9375, 1, -.5, -.75, -1} {
@@ -119,7 +119,7 @@ func testReceiveBalance(t *testing.T, server relay.Endpoint) {
 		var buf [frameSize * 4]byte
 		for range 24 {
 			<-tick.C
-			output.mixer.render(nil, buf[:], nil, frameSize)
+			output.mixer.render(buf[:])
 			for j, hz := range []float64{450, 750} {
 				var re, im float64
 				for i := range frameSize {
