@@ -115,7 +115,9 @@ func (r *room) sampleLinks(now time.Time) {
 			sample := src.screenStats(now)
 			st.SendFPS, st.SendKbps, st.BlockMS = sample.FPS, sample.Kbps, sample.BlockMS
 			st.Capture = sample.Capture
-			st.TargetFPS, st.Level = src.opts.FPS, r.control.level
+			// Level is retained on the wire for older viewers. Camera
+			// adaptation must never be reported as a screen downgrade.
+			st.TargetFPS, st.Level = src.opts.FPS, 0
 			st.PaceMS = int(time.Duration(p.net.screenPace.Swap(0)).Milliseconds())
 			st.WriteMS = int(time.Duration(p.net.screenWrite.Swap(0)).Milliseconds())
 			st.Late, st.Expired, st.Refresh = m.late, m.expired, m.refresh

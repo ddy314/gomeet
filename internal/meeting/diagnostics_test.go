@@ -85,6 +85,12 @@ func TestDesktopBurstBounds(t *testing.T) {
 	}
 	r.control.level = 1
 	r.rebalance()
+	r.vq.protect(time.Now())
+	if r.vq.pace.Burst() != 40 || r.vq.bytes.Burst() != 144000 || r.vq.backlog(time.Now()) != 8 {
+		t.Fatal("camera feedback or speech retry throttled screen")
+	}
+	r.peers = map[string]*peer{"a": {}, "b": {}}
+	r.rebalance()
 	if r.vq.pace.Burst() != 18 || r.vq.bytes.Burst() != 32000 {
 		t.Fatal("did not return to constrained burst limits")
 	}
@@ -95,7 +101,7 @@ func TestScreenDetails(t *testing.T) {
 	b, pb := repairRoom()
 	a.peers = map[string]*peer{"viewer": pa}
 	b.peers = map[string]*peer{"presenter": pb}
-	a.sources[screen] = &publisher{kind: screen, opts: vcodec.Options{FPS: 6}, stats: ScreenStats{
+	a.sources[screen] = &publisher{kind: screen, opts: screenOptions(HighDetail), stats: ScreenStats{
 		Capture: vcodec.CaptureRates{Mode: "cuda", Input: 165}, FPS: 4, BlockMS: 577,
 	}}
 	b.sources[screen] = nil
@@ -126,7 +132,7 @@ func TestScreenDetails(t *testing.T) {
 	}
 	b.receiveStats(pb, packet, now.Add(time.Second))
 	s := pb.diagnostics.stats
-	if !s.Remote || s.TargetFPS != 6 || s.Level != 3 || s.PaceMS != 571 || s.WriteMS != 6 || s.Late != 9 || s.Expired != 2 || s.Refresh != 1 || s.BlockMS != 577 || s.Capture != (vcodec.CaptureRates{}) {
+	if !s.Remote || s.TargetFPS != 60 || s.Level != 0 || s.PaceMS != 571 || s.WriteMS != 6 || s.Late != 9 || s.Expired != 2 || s.Refresh != 1 || s.BlockMS != 577 || s.Capture != (vcodec.CaptureRates{}) {
 		t.Fatal(s)
 	}
 	b.sampleLinks(now.Add(2 * time.Second))

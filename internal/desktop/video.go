@@ -113,7 +113,7 @@ func (a *app) sharePanel(open *ui.Signal[bool], panel ui.Element) {
 	ui.Column().Style(s.Gap(8)).Children(func() {
 		ui.Row().Style(s.Gap(10), s.Align(s.Center)).Children(func() {
 			ui.Text("画质").Style(s.TextColor(light), s.FontSize(14))
-			ui.Text("分辨率固定，网络拥塞或观看人数增加时会降低帧率").Style(s.FontSize(12), s.TextColor(light))
+			ui.Text("共享期间固定所选档位，网络不畅时画面可能卡顿").Style(s.FontSize(12), s.TextColor(light))
 		})
 		qualitySelector(quality)
 	})
@@ -175,9 +175,6 @@ func screenQualityText(stats meeting.ScreenStats) string {
 		return ""
 	}
 	label := fmt.Sprintf("上限 %dp / %d 帧", stats.MaxHeight, stats.MaxFPS)
-	if stats.Reduced {
-		label = "已降帧 · " + label
-	}
 	if stats.FPS > 0 {
 		label += fmt.Sprintf("　编码 %d 帧/秒 · %.2f Mbps", stats.FPS, float64(stats.Kbps)/1000)
 	}

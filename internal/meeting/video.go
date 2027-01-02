@@ -186,7 +186,6 @@ type screenInput func(context.Context, capture.Source, int, func(*image.RGBA)) e
 type ScreenStats struct {
 	Capture            vcodec.CaptureRates
 	MaxHeight, MaxFPS  int
-	Reduced            bool
 	FPS, Kbps, BlockMS int
 }
 
@@ -204,7 +203,6 @@ type publisher struct {
 	lastKey                time.Time
 	opts                   vcodec.Options
 	live                   atomic.Bool
-	fps                    atomic.Int32
 	frames, bytes, blocked atomic.Int64
 	measured               time.Time
 	stats                  ScreenStats
@@ -214,10 +212,9 @@ type publisher struct {
 // or no pictures. Do not keep displaying the last busy second indefinitely.
 func (v *publisher) screenStats(now time.Time) ScreenStats {
 	o := v.opts
-	// Tier changes can occur faster than the sample period. Keep the
+	// Keyframe requests may restart the encoder. Keep the
 	// counters across encoder replacements within this share.
 	v.stats.MaxHeight, v.stats.MaxFPS = o.Height, o.FPS
-	v.stats.Reduced = o.FPS < options(screen, v.quality, 1, false).FPS
 	if v.measured.IsZero() {
 		v.measured = now
 	} else if elapsed := now.Sub(v.measured); elapsed >= time.Second {
@@ -230,22 +227,27 @@ func (v *publisher) screenStats(now time.Time) ScreenStats {
 	return v.stats
 }
 
-func options(kind int, q Quality, peers int, both bool) vcodec.Options {
-	o := vcodec.Options{Width: 1920, Height: 1080, FPS: 60, Bitrate: 4600000}
+// Screen presets are immutable for the lifetime of the share. The sender
+// fans out the same encoded picture, regardless of viewer count or feedback.
+func screenOptions(q Quality) vcodec.Options {
 	switch q {
 	case Smooth:
-		o = vcodec.Options{Width: 1280, Height: 720, FPS: 30, Bitrate: 1800000}
+		return vcodec.Options{Width: 1280, Height: 720, FPS: 30, Bitrate: 1800000}
 	case HighDetail:
-		o = vcodec.Options{Width: 2560, Height: 1440, FPS: 60, Bitrate: 6200000}
+		return vcodec.Options{Width: 2560, Height: 1440, FPS: 60, Bitrate: 6200000}
+	default:
+		return vcodec.Options{Width: 1920, Height: 1080, FPS: 60, Bitrate: 4600000}
 	}
-	if kind == camera {
-		o = vcodec.Options{Camera: true, Width: 1280, Height: 720, FPS: 30, Bitrate: 1300000}
-		if both || peers >= 3 {
-			o.Width, o.Height, o.FPS, o.Bitrate = 640, 360, 20, 540000
-		}
+}
+
+func options(kind int, q Quality, peers int, both bool) vcodec.Options {
+	if kind == screen {
+		return screenOptions(q)
 	}
-	// Every viewer receives an encrypted copy. Keep the selected desktop
-	// dimensions even when viewers join or the presenter enables a camera.
+	o := vcodec.Options{Camera: true, Width: 1280, Height: 720, FPS: 30, Bitrate: 1300000}
+	if both || peers >= 3 {
+		o.Width, o.Height, o.FPS, o.Bitrate = 640, 360, 20, 540000
+	}
 	budget := o.Bitrate
 	switch {
 	case peers >= 4:
@@ -257,9 +259,6 @@ func options(kind int, q Quality, peers int, both bool) vcodec.Options {
 		budget = 1800000 / peers
 	case peers == 2:
 		budget = 3100000 / peers
-	}
-	if kind == screen {
-		return limitScreen(o, budget)
 	}
 	o.Bitrate = min(o.Bitrate, budget)
 	if peers >= 4 {
@@ -274,16 +273,15 @@ func options(kind int, q Quality, peers int, both bool) vcodec.Options {
 }
 
 func (v *publisher) resize(peers int, both bool, level int) int {
-	// The pacer already reserves headroom for keyframes and transport
-	// overhead. A higher sustained encoder target can block an entire
-	// refresh behind the local byte limiter even on an idle connection.
-	next := adapt(options(v.kind, v.quality, peers, both), level)
+	next := options(v.kind, v.quality, peers, both)
+	if v.kind == camera {
+		next = adaptCamera(next, level)
+	}
 	if next == v.opts {
 		return next.Bitrate
 	}
 	previous := v.opts
 	v.opts = next
-	v.fps.Store(int32(next.FPS))
 	previous.Bitrate = next.Bitrate
 	if previous == next && v.control.Load().Apply(vcodec.Update{Bitrate: next.Bitrate}) {
 		return next.Bitrate
@@ -399,14 +397,14 @@ func (v *publisher) run(r *room) {
 	// allocate its queue when the direct path is unavailable.
 	startFrames := func() {
 		frames = make(chan *image.RGBA, 1)
-		fps := options(screen, v.quality, 1, false).FPS
+		fps := screenOptions(v.quality).FPS
 		go func() {
 			var clock captureClock
 			captureDone <- input(v.ctx, v.src, fps, func(img *image.RGBA) {
 				if img == nil || v.ctx.Err() != nil {
 					return
 				}
-				if !clock.accept(time.Now(), v.fps.Load()) {
+				if !clock.accept(time.Now(), int32(fps)) {
 					return
 				}
 				v.pic.latest.Store(img)

@@ -52,7 +52,7 @@ func linkReport(st *meeting.State) string {
 			if !sending {
 				b.WriteString("  对方发送端")
 			}
-			fmt.Fprintf(&b, "  拥塞等级 %d · 上限 %d 帧/秒 · 共享限速等待累计 %d ms · 写入累计 %d ms · 视频迟到 %d · 过期 %d · 共享刷新请求 %d\n",
+			fmt.Fprintf(&b, "  共享降档等级 %d · 上限 %d 帧/秒 · 共享限速等待累计 %d ms · 写入累计 %d ms · 视频迟到 %d · 过期 %d · 共享刷新请求 %d\n",
 				l.Level, l.TargetFPS, l.PaceMS, l.WriteMS, l.Late, l.Expired, l.Refresh)
 		}
 	}

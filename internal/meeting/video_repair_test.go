@@ -168,6 +168,7 @@ func TestVideoRepairPriority(t *testing.T) {
 
 func TestFastFeedbackProtectsSpeech(t *testing.T) {
 	r, p := repairRoom()
+	r.sources[camera] = &publisher{kind: camera}
 	start := time.Now()
 	for i := 0; i < 2; i++ {
 		p.net.video = 12
@@ -326,15 +327,16 @@ func TestFECRecoverablePairKeepsScreenQuality(t *testing.T) {
 
 func TestFastFeedbackSevereBacklog(t *testing.T) {
 	r, _ := repairRoom()
-	r.sources[screen] = &publisher{kind: screen, quality: FullHD, adjust: make(chan vcodec.Options, 1)}
+	r.sources[screen] = nil
+	r.sources[camera] = &publisher{kind: camera, adjust: make(chan vcodec.Options, 1)}
 	now := time.Now()
 	for i := range 2 {
 		r.vq.pressure.Add(3)
 		r.checkPaths(now.Add(time.Duration(i) * reportPeriod))
 	}
-	o := r.sources[screen].opts
-	if r.control.level != 2 || o.Width != 1920 || o.Height != 1080 || o.FPS != 19 {
-		t.Fatal("backlog must reduce frame rate at fixed resolution", r.control.level, o)
+	o := r.sources[camera].opts
+	if r.control.level != 2 || o.Width != 640 || o.Height != 360 || o.FPS != 24 {
+		t.Fatal("camera must adapt to severe backlog", r.control.level, o)
 	}
 }
 

@@ -153,17 +153,15 @@ func TestCongestionHysteresis(t *testing.T) {
 	if c.sample(now.Add(3*time.Second), true) || c.sample(now.Add(6*time.Second), false) || !c.sample(now.Add(6*time.Second+reportPeriod), false) || c.level != 0 {
 		t.Fatal("one outlier must neither force a drop nor postpone recovery")
 	}
-	for _, kind := range []int{screen, camera} {
-		for n := 1; n < MaxMembers; n++ {
-			base := options(kind, FullHD, n, false)
-			prior := base
-			for level := 1; level <= 3; level++ {
-				v := adapt(base, level)
-				if v.Width > prior.Width || v.Height > prior.Height || v.FPS > prior.FPS || v.Bitrate > prior.Bitrate {
-					t.Fatalf("non-monotonic limit %v -> %v", prior, v)
-				}
-				prior = v
+	for n := 1; n < MaxMembers; n++ {
+		base := options(camera, FullHD, n, false)
+		prior := base
+		for level := 1; level <= 3; level++ {
+			v := adaptCamera(base, level)
+			if v.Width > prior.Width || v.Height > prior.Height || v.FPS > prior.FPS || v.Bitrate > prior.Bitrate {
+				t.Fatalf("non-monotonic camera limit %v -> %v", prior, v)
 			}
+			prior = v
 		}
 	}
 }
@@ -175,7 +173,7 @@ func TestDetailDelayStep(t *testing.T) {
 		r.sources[screen] = src
 		r.rebalance()
 		start := time.Now()
-		slowed := false
+		<-src.adjust
 		for i := range 210 {
 			elapsed := time.Duration(i) * reportPeriod
 			now := start.Add(elapsed)
@@ -195,81 +193,85 @@ func TestDetailDelayStep(t *testing.T) {
 			r.consumeReport(p, p.net.report(now), now)
 			r.checkPaths(now)
 			out := src.opts.FitDesktop(image.Pt(3200, 2000))
-			if out.Width != 2304 || out.Height != 1440 {
+			if out.Width != 2304 || out.Height != 1440 || out.FPS != 60 || out.Bitrate != 6200000 || len(src.adjust) != 0 {
 				t.Fatalf("delay shift collapsed detail after %v (legacy=%v): %+v", elapsed, legacy, out)
 			}
-			slowed = slowed || out.FPS == 30
-			if !legacy && elapsed >= 11*time.Second && out.FPS != 60 {
-				t.Fatal("steady path never recovered", out)
+		}
+	}
+}
+
+// Exercise both directions of feedback, including the 16 ms jitter case
+// that previously took a two-person 1440p share down to 6 fps in 1.68 s.
+func TestScreenIgnoresCongestion(t *testing.T) {
+	for _, test := range []string{"jitter", "loss", "expired", "backlog", "combined"} {
+		t.Run(test, func(t *testing.T) {
+			r, p := repairRoom()
+			src := &publisher{kind: screen, quality: HighDetail, adjust: make(chan vcodec.Options, 1)}
+			r.sources[screen] = src
+			if test == "combined" {
+				r.sources[camera] = &publisher{kind: camera, adjust: make(chan vcodec.Options, 1)}
 			}
-		}
-		if !slowed {
-			t.Fatal("delay feedback was ignored")
-		}
+			r.rebalance()
+			want := <-src.adjust
+			r.vq.pending = make(chan videoMessage, 2)
+			start := time.Now()
+			for i := range 150 {
+				now := start.Add(time.Duration(i) * reportPeriod)
+				p.net.packets, p.net.video = 4, 12
+				if i < 100 {
+					if test == "jitter" || test == "combined" {
+						p.net.jitter = 16 * time.Millisecond
+					}
+					if test == "loss" || test == "combined" {
+						p.net.lost, p.net.burst = 3, 3
+					}
+					if test == "expired" || test == "combined" {
+						p.net.missing, p.net.late = 2, 9
+					}
+					if test == "backlog" || test == "combined" {
+						r.vq.pressure.Add(3)
+						r.vq.writeTime.Add(int64(reportPeriod))
+						if i == 0 {
+							r.vq.pending <- videoMessage{}
+							r.vq.pending <- videoMessage{}
+						}
+					}
+				} else {
+					p.net.jitter = 0
+				}
+				r.consumeReport(p, p.net.report(now), now)
+				r.checkPaths(now)
+				if src.opts != want || len(src.adjust) != 0 || r.vq.reduceCamera(now) || r.vq.bytes.Limit() < rate.Limit(6200000*13/80) {
+					t.Fatalf("sample %d changed preset or throttled stream: %+v", i, src.opts)
+				}
+				if i == 99 && test == "combined" && r.control.level != 3 {
+					t.Fatal("camera did not respond to sustained pressure")
+				}
+			}
+			if test == "expired" && (p.diagnostics.expired != 200 || p.diagnostics.late != 900) {
+				t.Fatal("viewer diagnostics lost")
+			}
+		})
 	}
 }
 
-func TestDetailLossAndRecovery(t *testing.T) {
-	r, p := repairRoom()
-	src := &publisher{kind: screen, quality: HighDetail, adjust: make(chan vcodec.Options, 1)}
-	r.sources[screen] = src
-	r.rebalance()
-	start := time.Now()
-	var seen [4]bool
-	for i := range 325 {
-		now := start.Add(time.Duration(i) * reportPeriod)
-		p.net.video = 12
-		// Sustained loss must protect audio. A single expired bundle
-		// every 5 seconds afterwards must not pin the lowest tier.
-		if i < 32 || i%63 == 0 {
-			p.net.missing = 1
-		}
-		r.consumeReport(p, p.net.report(now), now)
-		r.checkPaths(now)
-		o := src.opts
-		seen[r.control.level] = true
-		want := [4][3]int{{1440, 60, 6200000}, {1440, 30, 4000000}, {1440, 15, 2000000}, {1440, 6, 720000}}
-		if [3]int{o.Height, o.FPS, o.Bitrate} != want[r.control.level] {
-			t.Fatalf("tier %d: %+v", r.control.level, o)
-		}
-		if r.control.level == 3 && r.vq.bytes.Limit() != 160000 {
-			t.Fatal("unexpected constrained pacer rate", r.vq.bytes.Limit())
-		}
-		if i == 31 && r.control.level != 3 {
-			t.Fatal("failed to cut rate during sustained loss")
-		}
-	}
-	if seen != [4]bool{true, true, true, true} || r.control.level != 0 {
-		t.Fatal("missing tier or stuck at reduced quality", seen, src.opts)
-	}
-}
-
-// Exercise every combination of fan-out, simultaneous camera and path
-// pressure. A fixed canvas alone is insufficient if each frame gets fewer
-// bits as the room fills up.
 func TestFixedScreenResolution(t *testing.T) {
-	for _, quality := range []Quality{Smooth, FullHD, HighDetail} {
-		base := options(screen, quality, 1, false)
+	for q, want := range map[Quality]vcodec.Options{
+		Smooth:     {Width: 1280, Height: 720, FPS: 30, Bitrate: 1800000},
+		FullHD:     {Width: 1920, Height: 1080, FPS: 60, Bitrate: 4600000},
+		HighDetail: {Width: 2560, Height: 1440, FPS: 60, Bitrate: 6200000},
+	} {
+		src := &publisher{kind: screen, quality: q, adjust: make(chan vcodec.Options, 1)}
+		src.resize(1, false, 0)
+		if got := <-src.adjust; got != want {
+			t.Fatalf("preset %d: %+v", q, got)
+		}
 		for _, both := range []bool{false, true} {
 			for n := 1; n < MaxMembers; n++ {
-				room := options(screen, quality, n, both)
-				budget := [...]int{0, base.Bitrate, 1550000, 600000, 320000, 320000}[n]
-				if both && n >= 4 {
-					budget = 180000
-				}
-				prev := base
 				for level := range 4 {
-					got := adapt(room, level)
-					if got.Width != base.Width || got.Height != base.Height ||
-						got.FPS <= 0 || got.FPS > prev.FPS || got.Bitrate > min(budget, prev.Bitrate) ||
-						got.Bitrate*base.FPS < base.Bitrate*got.FPS {
-						t.Fatalf("quality=%d viewers=%d camera=%t level=%d: base=%+v prev=%+v got=%+v", quality, n, both, level, base, prev, got)
+					if rate := src.resize(n, both, level); rate != want.Bitrate || src.opts != want || len(src.adjust) != 0 {
+						t.Fatalf("quality=%d viewers=%d camera=%t level=%d: %+v", q, n, both, level, src.opts)
 					}
-					src := &publisher{kind: screen, quality: quality, adjust: make(chan vcodec.Options, 1)}
-					if target := src.resize(n, both, level); src.opts != got || target != got.Bitrate {
-						t.Fatalf("screen encoder and path must agree: path=%+v encoder=%+v target=%d", got, src.opts, target)
-					}
-					prev = got
 				}
 			}
 		}
@@ -299,8 +301,9 @@ func TestFailedQualityProbeBacksOff(t *testing.T) {
 
 func TestVideoWriterHeadroom(t *testing.T) {
 	r, _ := repairRoom()
-	src := &publisher{kind: screen, quality: HighDetail, adjust: make(chan vcodec.Options, 1)}
-	r.sources[screen] = src
+	r.sources[screen] = nil
+	src := &publisher{kind: camera, adjust: make(chan vcodec.Options, 1)}
+	r.sources[camera] = src
 	r.rebalance()
 	r.vq.pending = make(chan videoMessage, 2)
 	now := time.Now()
@@ -330,7 +333,7 @@ func TestVideoWriterHeadroom(t *testing.T) {
 		t.Fatal("tried to upgrade on a busy link", r.control)
 	}
 	run(175, 0)
-	if r.control.level != 0 || src.opts.Height != 1440 || src.opts.FPS != 60 {
+	if r.control.level != 0 || src.opts != options(camera, FullHD, 1, false) {
 		t.Fatal("failed to recover after the writer drained", r.control, src.opts)
 	}
 }

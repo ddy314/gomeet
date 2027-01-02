@@ -514,12 +514,12 @@ func TestScreenStats(t *testing.T) {
 		t.Fatal("stale measurements on idle screen", got)
 	}
 	src.frames.Add(55)
-	src.opts = adapt(base, 1)
+	src.resize(MaxMembers-1, true, 3)
 	src.screenStats(now.Add(3800 * time.Millisecond))
 	src.blocked.Store(219)
 	src.bytes.Store(60000)
-	if got := src.screenStats(now.Add(4 * time.Second)); got != (ScreenStats{MaxHeight: 1440, MaxFPS: 30, Reduced: true, FPS: 55, BlockMS: 219, Kbps: 480}) {
-		t.Fatal("tier change lost a measurement", got)
+	if got := src.screenStats(now.Add(4 * time.Second)); got != (ScreenStats{MaxHeight: 1440, MaxFPS: 60, FPS: 55, BlockMS: 219, Kbps: 480}) {
+		t.Fatal("viewer change lost a measurement", got)
 	}
 }
 

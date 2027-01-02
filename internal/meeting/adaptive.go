@@ -161,6 +161,11 @@ func (r *room) consumeReport(p *peer, b []byte, now time.Time) {
 	if burst >= 2 || lost >= 2 || jitter >= 12 {
 		p.voice.tx.protect(max(2, burst), now)
 	}
+	// Keep collecting viewer diagnostics and protecting speech even
+	// when there is no camera to adapt.
+	if r.sources[camera] == nil {
+		return
+	}
 	// These counters measure missing originals *before* FEC. Repeated
 	// pairs can be fully recovered without sacrificing screen quality.
 	// Larger bursts, queueing and actual audio retries protect speech.
@@ -260,7 +265,7 @@ func (r *room) checkPaths(now time.Time) {
 	c.next = now.Add(reportPeriod)
 	blocked := r.vq.pressure.Swap(0)
 	busy := time.Duration(r.vq.writeTime.Swap(0))
-	if r.sources[camera] == nil && r.sources[screen] == nil {
+	if r.sources[camera] == nil {
 		*c = congestion{next: c.next}
 		return
 	}
@@ -283,37 +288,13 @@ func (r *room) checkPaths(now time.Time) {
 	c.remote, c.caution = false, false
 }
 
-// Reserve at least the nominal average bits per frame. Reducing bitrate
-// alone at fixed dimensions can smear text just as much as downscaling.
-func limitScreen(o vcodec.Options, budget int) vcodec.Options {
-	if budget < o.Bitrate {
-		budget = max(budget, (o.Bitrate+o.FPS-1)/o.FPS)
-		o.FPS = o.FPS * budget / o.Bitrate
-		o.Bitrate = budget
-	}
-	return o
-}
-
-// Congestion and room size share the same screen policy. Only the camera
-// may change dimensions while live.
-func adapt(o vcodec.Options, level int) vcodec.Options {
+// Only the camera participates in automatic quality changes.
+func adaptCamera(o vcodec.Options, level int) vcodec.Options {
 	if level == 0 {
 		return o
 	}
-	budget := o.Bitrate * (100 - 18*level) / 100
-	if o.Camera {
-		o.Width, o.Height = min(o.Width, 640), min(o.Height, 360)
-		o.FPS = min(o.FPS, 24)
-		o.Bitrate = min(budget, 600000/level)
-		return o
-	}
-	rate := [...]int{0, 2700000, 1500000, 720000}[level]
-	if o.Height == 1440 {
-		rate = [...]int{0, 4000000, 2000000, 720000}[level]
-	}
-	o = limitScreen(o, min(budget, rate))
-	if o.Height == 1440 {
-		o.FPS = min(o.FPS, [...]int{0, 30, 15, 6}[level])
-	}
+	o.Width, o.Height = min(o.Width, 640), min(o.Height, 360)
+	o.FPS = min(o.FPS, 24)
+	o.Bitrate = min(o.Bitrate*(100-18*level)/100, 600000/level)
 	return o
 }

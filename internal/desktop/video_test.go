@@ -51,21 +51,21 @@ func TestShareUI(t *testing.T) {
 	}
 	sharing := state
 	sharing.Self.Screen = &meeting.Picture{}
-	sharing.Self.ScreenStats = meeting.ScreenStats{MaxHeight: 1440, MaxFPS: 30, Reduced: true, FPS: 28, Kbps: 2410}
+	sharing.Self.ScreenStats = meeting.ScreenStats{MaxHeight: 1440, MaxFPS: 60, FPS: 28, Kbps: 2410}
 	sharing.Self.ComputerSound = true
 	a.state.Set(&sharing)
 	tt.Frame()
 	tt.Advance(time.Second)
 	shot(t, tt, "sending")
-	if !tt.HasText("停止共享") || !tt.HasText("共享电脑音频") || !tt.HasText("已降帧 · 上限 1440p / 30 帧　编码 28 帧/秒 · 2.41 Mbps") {
+	if !tt.HasText("停止共享") || !tt.HasText("共享电脑音频") || !tt.HasText("上限 1440p / 60 帧　编码 28 帧/秒 · 2.41 Mbps") {
 		t.Fatal(tt.Texts())
 	}
-	recovered := sharing
-	recovered.Self.ScreenStats = meeting.ScreenStats{MaxHeight: 1440, MaxFPS: 60}
-	a.state.Set(&recovered)
+	idle := sharing
+	idle.Self.ScreenStats = meeting.ScreenStats{MaxHeight: 1440, MaxFPS: 60}
+	a.state.Set(&idle)
 	tt.Frame()
 	if !tt.HasText("上限 1440p / 60 帧") {
-		t.Fatal("stale quality after recovery", tt.Texts())
+		t.Fatal("stale frame count on idle screen", tt.Texts())
 	}
 	a.session = meeting.New()
 	click(t, tt, "停止共享")

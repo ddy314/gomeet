@@ -135,13 +135,18 @@ type videoQueue struct {
 	pending        chan videoMessage
 	space          chan struct{}
 	pace           *rate.Limiter
+	sharing        atomic.Bool
 	protectedUntil atomic.Int64
 }
 
-// Briefly reduce video traffic while speech is missing. Keep the same
-// encoder and screen permission; queued pixels are replaced upstream.
+// Protect speech retransmissions. Do not put a second packet limiter
+// in front of a screen share, even when the camera uses the same queue.
 func (q *videoQueue) protect(now time.Time) {
 	q.protectedUntil.Store(now.Add(1500 * time.Millisecond).UnixMilli())
+}
+
+func (q *videoQueue) reduceCamera(now time.Time) bool {
+	return !q.sharing.Load() && now.UnixMilli() < q.protectedUntil.Load()
 }
 
 func (q *videoQueue) start(ctx context.Context, send func(message) error, fail func()) {
@@ -183,7 +188,7 @@ func (q *videoQueue) write(ctx context.Context, m videoMessage, reduced *rate.Li
 	if err := q.pace.Wait(ctx); err != nil {
 		return err
 	}
-	if time.Now().UnixMilli() < q.protectedUntil.Load() {
+	if q.reduceCamera(time.Now()) {
 		if err := reduced.Wait(ctx); err != nil {
 			return err
 		}
@@ -222,7 +227,7 @@ func (q *videoQueue) write(ctx context.Context, m videoMessage, reduced *rate.Li
 // Leave burst space for both tracks so Pion never blocks speech.
 func (q *videoQueue) backlog(now time.Time) int {
 	limit := int(q.pace.Limit())
-	if now.UnixMilli() < q.protectedUntil.Load() {
+	if q.reduceCamera(now) {
 		limit = min(limit, 95)
 	}
 	return max(1, min(8, limit/30, int(q.bytes.Limit())/relay.MaxPacket/30))
@@ -332,6 +337,7 @@ func (r *room) packetWriter(ctx context.Context, id string, soundID *atomic.Uint
 // the original 400 messages/second admission limit of the room server.
 func (r *room) rebalance() {
 	count := max(1, len(r.peers))
+	r.vq.sharing.Store(r.sources[screen] != nil)
 	// Reserve up to 25 path reports/s across the room and leave the
 	// remaining headroom for ICE, keyframe requests and speech repair.
 	budget := 345 - 50*count
@@ -357,11 +363,11 @@ func (r *room) rebalance() {
 	// Leave headroom for SRTP, IDRs and rate-control excursions. QUIC still
 	// controls the actual connection. The byte budget only paces video.
 	r.vq.bytes.SetLimit(rate.Limit(max(160000, total*13/80)))
-	// Let a single healthy desktop stream use idle tokens for one IDR.
+	// Let a single desktop stream use idle tokens for one IDR.
 	// Stay below the relay's 64-record queue and keep the long-term
-	// packet and byte limits. Constrained paths retain the smaller burst.
+	// packet and byte limits. Multiple viewers retain the smaller burst.
 	packets, bytes := 18, 32000
-	if count == 1 && r.sources[screen] != nil && r.control.level == 0 {
+	if count == 1 && r.sources[screen] != nil {
 		packets, bytes = 40, min(144000, total/40)
 	}
 	r.vq.pace.SetBurst(packets)
