@@ -14,6 +14,9 @@ type LinkStats struct {
 	ReceiveFPS, GapMS              int
 	SendFPS, SendKbps, BlockMS     int
 	Remote                         bool
+	// Sender-local details for the copied report. Never put them on the wire.
+	TargetFPS, Level, PaceMS, WriteMS int
+	Late, Expired, Refresh            int
 }
 
 const (
@@ -48,11 +51,13 @@ func ageMS(mark uint64, now time.Time) uint32 {
 }
 
 type linkMeter struct {
-	enabled    bool
-	next, last time.Time
-	stats      LinkStats
-	source     *publisher
-	picture    *Picture
+	enabled                bool
+	lastAck                uint32
+	late, expired, refresh int
+	next, last             time.Time
+	stats                  LinkStats
+	source                 *publisher
+	picture                *Picture
 }
 
 func (r *room) sampleLinks(now time.Time) {
@@ -61,6 +66,10 @@ func (r *room) sampleLinks(now time.Time) {
 		m := &p.diagnostics
 		pic := p.video[screen].Load()
 		if src != m.source || pic != m.picture {
+			if src != m.source {
+				p.net.screenPace.Store(0)
+				p.net.screenWrite.Store(0)
+			}
 			*m = linkMeter{enabled: m.enabled, source: src, picture: pic}
 		}
 		if (src == nil && pic == nil) || now.Before(m.next) {
@@ -92,7 +101,13 @@ func (r *room) sampleLinks(now time.Time) {
 			marker = pic.meter.marker.Load()
 		}
 		if src != nil {
-			st.SendFPS, st.SendKbps, st.BlockMS = src.stats.FPS, src.stats.Kbps, src.stats.BlockMS
+			sample := src.screenStats(now)
+			st.SendFPS, st.SendKbps, st.BlockMS = sample.FPS, sample.Kbps, sample.BlockMS
+			st.TargetFPS, st.Level = src.opts.FPS, r.control.level
+			st.PaceMS = int(time.Duration(p.net.screenPace.Swap(0)).Milliseconds())
+			st.WriteMS = int(time.Duration(p.net.screenWrite.Swap(0)).Milliseconds())
+			st.Late, st.Expired, st.Refresh = m.late, m.expired, m.refresh
+			m.late, m.expired, m.refresh = 0, 0, 0
 		}
 		if !m.enabled {
 			continue
@@ -127,7 +142,10 @@ func (r *room) receiveStats(p *peer, b []byte, now time.Time) {
 		st.ReceiveFPS, st.GapMS = read(1), read(2)
 		st.FrameRTT = 0
 		id, hold := binary.BigEndian.Uint32(b[18:]), binary.BigEndian.Uint32(b[22:])
-		if id != 0 && hold < 3000 {
+		// A quiet or stalled viewer may report the same marker several
+		// times. Only a new frame gives a new timing sample.
+		if id != 0 && id != m.lastAck && hold < 3000 {
+			m.lastAck = id
 			sent := &r.video[screen].sent
 			for i := range sent {
 				v := sent[i].Load()

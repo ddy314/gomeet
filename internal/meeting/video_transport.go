@@ -179,6 +179,7 @@ func (q *videoQueue) write(ctx context.Context, m videoMessage, reduced *rate.Li
 	if !m.current() {
 		return nil
 	}
+	beforePace := time.Now()
 	if err := q.pace.Wait(ctx); err != nil {
 		return err
 	}
@@ -190,7 +191,11 @@ func (q *videoQueue) write(ctx context.Context, m videoMessage, reduced *rate.Li
 	if !m.current() {
 		return nil
 	}
-	if err := q.bytes.WaitN(ctx, len(m.Packet)); err != nil {
+	size := len(m.Packet)
+	if m.path != nil && !m.fast {
+		size = max(size, reliableMinimum) // include stream padding
+	}
+	if err := q.bytes.WaitN(ctx, size); err != nil {
 		return err
 	}
 	if !m.current() {
@@ -202,7 +207,12 @@ func (q *videoQueue) write(ctx context.Context, m videoMessage, reduced *rate.Li
 	}
 	err := q.transmit(m, send)
 	// Exclude both local pacers from the transport's busy time.
-	q.writeTime.Add(int64(time.Since(start)))
+	busy := time.Since(start)
+	q.writeTime.Add(int64(busy))
+	if m.kind == screen && m.path != nil {
+		m.path.screenPace.Add(int64(start.Sub(beforePace)))
+		m.path.screenWrite.Add(int64(busy))
+	}
 	return err
 }
 
@@ -271,7 +281,9 @@ func (r *room) packetWriter(ctx context.Context, id string, soundID *atomic.Uint
 				msg := videoMessage{message: message{Type: "media", To: id, Packet: b}, peer: ctx, done: done, created: time.Now(), kind: kind}
 				if tagged {
 					msg.path = &p.net
-					msg.fast = r.video[kind].fast.Load()
+					// Small screen deltas still depend on the previous large
+					// picture. Never let them overtake it via QUIC datagrams.
+					msg.fast = kind == camera && r.video[kind].fast.Load()
 				}
 				select {
 				case r.vq.pending <- msg:

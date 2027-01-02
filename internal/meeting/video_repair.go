@@ -38,28 +38,39 @@ type sentBundle struct {
 
 func (h *videoHistory) save(id uint32, m videoMessage, now time.Time) {
 	h.mu.Lock()
-	h.latest, h.announced = id, false
+	// A datagram tail probe can pass the very stream record it
+	// announces. Only probe a stream tail once its write completes.
+	h.latest, h.announced = id, m.Packet[15] == streamShard
 	item := &h.items[id%windowSize]
 	*item = sentBundle{id: id, at: now, end: m.done, packet: append(item.packet[:0], m.Packet...)}
 	h.mu.Unlock()
 }
 
+func (h *videoHistory) written(id uint32) {
+	h.mu.Lock()
+	if h.latest == id {
+		h.items[id%windowSize].at = time.Now()
+		h.announced = false
+	}
+	h.mu.Unlock()
+}
+
 // After a quiet interval report the last sent serial once. A lost final
 // single-shard delta has no parity and no successor to expose the hole.
-func (h *videoHistory) tail(now time.Time) (uint32, bool) {
+func (h *videoHistory) tail(now time.Time) (uint32, bool, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	item := &h.items[h.latest%windowSize]
 	age := now.Sub(item.at)
 	if h.announced || item.packet == nil || age < tailIdle || age >= repairAge {
-		return 0, false
+		return 0, false, false
 	}
 	h.announced = true
 	select {
 	case <-item.end:
-		return 0, false
+		return 0, false, false
 	default:
-		return item.id, true
+		return item.id, item.packet[15] == streamShard, true
 	}
 }
 
@@ -74,9 +85,13 @@ func (r *room) requestVideoRepair(p *peer, now time.Time) {
 	for kind := range p.net.rx {
 		w := &p.net.rx[kind]
 		if p.net.enabled.Load() && r.sources[kind] != nil && !now.Before(r.vq.nextTail) {
-			if last, ok := p.net.cache[kind].tail(now); ok {
+			if last, ordered, ok := p.net.cache[kind].tail(now); ok {
 				r.vq.nextTail = now.Add(100 * time.Millisecond)
-				r.repairMedia(p, videoRequestPacket(kind, announceTail, last), 0)
+				probe := videoRequestPacket(kind, announceTail, last)
+				if ordered {
+					probe = append(probe, make([]byte, reliableMinimum-requestSize)...)
+				}
+				r.repairMedia(p, probe, 0)
 			}
 		}
 		pic := p.video[kind].Load()
@@ -111,7 +126,10 @@ func (r *room) receiveVideoRequest(p *peer, b []byte, now time.Time) bool {
 	if len(b) < 4 || string(b[:4]) != videoRequest {
 		return false
 	}
-	if !p.net.repair.Load() || len(b) != requestSize || b[4] > screen {
+	// Old peers ignore padded announcements. Only the tail operation
+	// may be padded to select the reliable lane.
+	orderedTail := len(b) == reliableMinimum && b[5] == announceTail
+	if !p.net.repair.Load() || (len(b) != requestSize && !orderedTail) || b[4] > screen {
 		return true
 	}
 	kind := int(b[4])
@@ -140,6 +158,9 @@ func (r *room) receiveVideoRequest(p *peer, b []byte, now time.Time) bool {
 		// IDRs benefit every viewer. Coalesce requests across the room.
 		if !now.Before(r.vq.nextIDR[kind]) {
 			r.vq.nextIDR[kind] = now.Add(idrInterval)
+			if kind == screen {
+				p.diagnostics.refresh++
+			}
 			src.requestIDR()
 		}
 	case requestBundle:

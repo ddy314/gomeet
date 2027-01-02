@@ -370,3 +370,70 @@ func TestVideoRepairIdleSurfaceFallback(t *testing.T) {
 		t.Fatal("repeated idle request")
 	}
 }
+
+// Model a busy stream with 180 ms extra delay, while datagrams (including
+// telemetry) arrive immediately. A small dependent frame or idle probe
+// must not start a 28 ms expiry timer for a reference still in flight.
+func TestScreenOrderUnderStreamDelay(t *testing.T) {
+	r, p := repairRoom()
+	viewer, rx := repairRoom()
+	r.repairs = make(chan queuedMedia, 2)
+	r.vq.pending = make(chan videoMessage, 2)
+	p.screenID.Store(123)
+	write := r.packetWriter(t.Context(), "B", new(atomic.Uint32), true, p)
+	var stream [][]byte
+	for _, small := range []bool{false, true} {
+		packet := sampleSpeech(1)
+		packet[1] = 128 | videoPT
+		if !small {
+			packet = append(packet, make([]byte, 1150)...)
+		}
+		r.video[screen].fast.Store(small)
+		write(packet)
+		if len(r.vq.pending) != 1 {
+			t.Fatal("no video queued")
+		}
+		m := <-r.vq.pending
+		if m.kind != screen {
+			t.Fatal("wrong track")
+		}
+		err := r.vq.transmit(m, func(msg message) error {
+			if len(msg.Packet) < reliableMinimum || msg.Packet[15] != streamShard {
+				t.Fatal("screen delta could overtake its reference")
+			}
+			r.requestVideoRepair(p, time.Now().Add(70*time.Millisecond))
+			if len(r.media)+len(r.repairs) != 0 {
+				t.Fatal("probed an unfinished write")
+			}
+			stream = append(stream, bytes.Clone(msg.Packet))
+			return nil
+		})
+		m.recycle()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := time.Now()
+	r.requestVideoRepair(p, now.Add(60*time.Millisecond))
+	if len(r.media) != 0 || len(r.repairs) != 1 {
+		t.Fatal("idle probe overtook ordered video")
+	}
+	probe := (<-r.repairs).Packet
+	if len(probe) != reliableMinimum || probe[5] != announceTail {
+		t.Fatal("invalid ordered probe")
+	}
+	delivered := 0
+	later := now.Add(180 * time.Millisecond)
+	for _, b := range stream {
+		rx.net.receiveVideo(b, later, func([]byte) { delivered++ })
+	}
+	viewer.receiveVideoRequest(rx, probe, later.Add(60*time.Millisecond))
+	if delivered != 2 || rx.net.missing != 0 || !rx.net.rx[screen].gap.IsZero() {
+		t.Fatal("intact stream expired")
+	}
+	// A dropped final record at the relay must still trigger recovery.
+	missing, peer := repairRoom()
+	missing.receiveVideoRequest(peer, probe, later)
+	missing.requestVideoRepair(peer, later.Add(10*time.Millisecond))
+	dequeueVideo(t, missing, requestBundle)
+}

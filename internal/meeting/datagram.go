@@ -43,20 +43,28 @@ func (q *videoQueue) transmit(m videoMessage, send func(message) error) error {
 	binary.BigEndian.PutUint32(h[8:], uint32(m.created.Sub(videoEpoch).Milliseconds()))
 	binary.BigEndian.PutUint16(h[12:], uint16(size))
 	h[14] = byte(m.kind)
-	if l.repair.Load() {
-		l.cache[m.kind].save(id, m, now)
-	}
+	repair := l.repair.Load()
 	wire := m.message
 	if !m.fast || count > 3 || now.UnixMilli() < q.protectedUntil.Load() || len(q.pending) > 2 || count > 1 && (q.pace.Tokens() < float64(count+3) || !q.pace.AllowN(now, count)) {
 		h[15] = streamShard
+		if repair {
+			l.cache[m.kind].save(id, m, now)
+		}
 		if len(wire.Packet) < reliableMinimum {
 			wire.Packet = m.Packet[:reliableMinimum]
 			clear(wire.Packet[len(m.Packet):])
 		}
-		return send(wire)
+		err := send(wire)
+		if repair && err == nil {
+			l.cache[m.kind].written(id)
+		}
+		return err
+	}
+	h[15] = 0
+	if repair {
+		l.cache[m.kind].save(id, m, now)
 	}
 	if count == 1 {
-		h[15] = 0
 		return send(wire)
 	}
 	var parity [shardBytes]byte

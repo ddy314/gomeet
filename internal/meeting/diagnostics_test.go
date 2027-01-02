@@ -45,7 +45,19 @@ func TestLinkReport(t *testing.T) {
 	if st.FrameRTT != 88 || st.ReceiveFPS != 57 || st.GapMS != 112 {
 		t.Fatal(st)
 	}
+	a.sources[screen].frames.Add(66)
+	a.sources[screen].blocked.Store(28)
+	pa.net.screenPace.Store(int64(284 * time.Millisecond))
+	pa.net.screenWrite.Store(int64(5 * time.Millisecond))
+	pa.diagnostics.expired = 2
 	a.sampleLinks(start.Add(1100 * time.Millisecond))
+	if s := pa.diagnostics.stats; s.PaceMS != 284 || s.WriteMS != 5 || s.Expired != 2 {
+		t.Fatal(s)
+	}
+	a.receiveStats(pa, report, start.Add(2*time.Second))
+	if pa.diagnostics.stats.FrameRTT != 0 {
+		t.Fatal("repeated marker reported as fresh")
+	}
 	b.receiveStats(pb, (<-a.media).Packet, start.Add(1120*time.Millisecond))
 	if st := pb.diagnostics.stats; st.FrameRTT != 88 || st.SendFPS != 60 || st.BlockMS != 28 {
 		t.Fatal(st)

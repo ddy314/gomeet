@@ -212,12 +212,11 @@ type publisher struct {
 // or no pictures. Do not keep displaying the last busy second indefinitely.
 func (v *publisher) screenStats(now time.Time) ScreenStats {
 	o := v.opts
-	if v.measured.IsZero() || v.stats.MaxHeight != o.Height || v.stats.MaxFPS != o.FPS {
-		base := options(screen, v.quality, 1, false)
-		v.stats = ScreenStats{MaxHeight: o.Height, MaxFPS: o.FPS, Reduced: o.FPS < base.FPS}
-		v.frames.Store(0)
-		v.bytes.Store(0)
-		v.blocked.Store(0)
+	// Tier changes can occur faster than the sample period. Keep the
+	// counters across encoder replacements within this share.
+	v.stats.MaxHeight, v.stats.MaxFPS = o.Height, o.FPS
+	v.stats.Reduced = o.FPS < options(screen, v.quality, 1, false).FPS
+	if v.measured.IsZero() {
 		v.measured = now
 	} else if elapsed := now.Sub(v.measured); elapsed >= time.Second {
 		v.stats.FPS = int(float64(v.frames.Swap(0))/elapsed.Seconds() + 0.5)

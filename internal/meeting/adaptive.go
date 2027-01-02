@@ -16,7 +16,10 @@ const (
 // Only the room loop mutates receive statistics. The decoder reads the
 // cushion independently, and the packet writer sees negotiated capability.
 type mediaPath struct {
-	repair               atomic.Bool
+	repair atomic.Bool
+
+	screenPace, screenWrite atomic.Int64 // nanoseconds since previous diagnostic sample
+
 	cache                [2]videoHistory
 	reportInterval       time.Duration
 	enabled              atomic.Bool
@@ -151,6 +154,8 @@ func (r *room) consumeReport(p *peer, b []byte, now time.Time) {
 	}
 	received, lost, burst, jitter := int(b[8]), int(b[9]), int(b[10]), int(b[11])
 	video, missing, late := int(b[12]), int(b[13]), int(b[14])
+	p.diagnostics.late += late
+	p.diagnostics.expired += missing
 	repeatedLoss := missing != 0 && l.previousLoss && now.Sub(l.lastFeedback) <= pressureInterval
 	l.ack, l.lastFeedback, l.previousLoss = seq, now, missing != 0
 	if burst >= 2 || lost >= 2 || jitter >= 12 {
