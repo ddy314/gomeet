@@ -581,3 +581,26 @@ func TestVideoBacklogBudget(t *testing.T) {
 		t.Fatal("three SRTP packets should fit one bundle")
 	}
 }
+
+func TestScreenWriteStall(t *testing.T) {
+	ctx := t.Context()
+	var q videoQueue
+	q.start(ctx, func(message) error { return nil }, func() { t.Error("unexpected close") })
+	q.sharing.Store(true)
+	packets, bandwidth := q.pace.Limit(), q.bytes.Limit()
+	m := videoMessage{kind: screen, peer: ctx, message: message{Packet: make([]byte, 3900)}}
+	if err := q.write(ctx, m, nil, func(message) error { time.Sleep(40 * time.Millisecond); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	until := time.UnixMilli(q.stalledUntil.Load())
+	if until.Before(time.Now()) || q.backlog(until.Add(-time.Millisecond)) != 1 || q.backlog(until) != 8 {
+		t.Fatal("stall did not bound and restore backlog")
+	}
+	if q.pace.Limit() != packets || q.bytes.Limit() != bandwidth {
+		t.Fatal("rate limits changed")
+	}
+	q.sharing.Store(false)
+	if q.backlog(until.Add(-time.Millisecond)) != 8 {
+		t.Fatal("screen stall leaked to camera")
+	}
+}

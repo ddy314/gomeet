@@ -111,6 +111,9 @@ func TestMixedRelay(t *testing.T) {
 	}
 	send(a, Message{Type: "create", Access: e.Access, Member: Member{Name: "A"}})
 	host := read(a, "welcome")
+	if stats := a.PathStats(); stats.Protocol != "QUIC" || stats.Sent == 0 {
+		t.Fatal(stats)
+	}
 	for _, v2 := range []bool{false, true} {
 		cfg, err := e.TLS()
 		if err != nil {
@@ -125,6 +128,9 @@ func TestMixedRelay(t *testing.T) {
 		}
 		b := &Conn{stream: c, tcp: c, v2: c.ConnectionState().NegotiatedProtocol == binaryALPN}
 		defer b.Close()
+		if stats := b.PathStats(); stats != (PathStats{Protocol: "TCP"}) {
+			t.Fatal(stats)
+		}
 		if b.v2 != v2 {
 			t.Fatal("incorrect TLS negotiation")
 		}

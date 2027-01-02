@@ -3,7 +3,6 @@ package vcodec
 import (
 	"context"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -11,8 +10,33 @@ import (
 // It counts buffers from the portal (including keepalives), after the
 // leaky queue and immediately before scaling, respectively.
 type CaptureMeter struct {
-	mode   atomic.Pointer[string]
-	counts [4]atomic.Int64
+	mu     sync.Mutex
+	mode   string
+	poll   func()
+	counts [4]int64
+}
+
+// Sample native counters on the room clock, even while the encoder is
+// stuck in emit. Detach waits for any in-flight read before gst_close.
+func (m *CaptureMeter) attach(mode string, read func(*uint32)) func() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.mode = mode
+	var prev [4]uint32
+	m.poll = func() {
+		var counts [4]uint32
+		read(&counts[0])
+		for i, v := range counts {
+			m.counts[i] += int64(v - prev[i])
+		}
+		prev = counts
+	}
+	return func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		m.poll()
+		m.mode, m.poll = "", nil
+	}
 }
 
 type CaptureRates struct {
@@ -21,18 +45,23 @@ type CaptureRates struct {
 }
 
 func (m *CaptureMeter) Rates(elapsed time.Duration) CaptureRates {
-	mode := m.mode.Load()
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if elapsed <= 0 {
 		return CaptureRates{}
 	}
+	if m.poll != nil {
+		m.poll()
+	}
 	var fps [4]int
 	for i := range fps {
-		fps[i] = int(float64(m.counts[i].Swap(0))/elapsed.Seconds() + 0.5)
+		fps[i] = int(float64(m.counts[i])/elapsed.Seconds() + 0.5)
+		m.counts[i] = 0
 	}
-	if mode == nil {
+	if m.mode == "" {
 		return CaptureRates{}
 	}
-	return CaptureRates{Mode: *mode, Input: fps[0], Queued: fps[1], Selected: fps[2], Repeated: fps[3]}
+	return CaptureRates{Mode: m.mode, Input: fps[0], Queued: fps[1], Selected: fps[2], Repeated: fps[3]}
 }
 
 // Control belongs to a single encoder generation. Settings never leak

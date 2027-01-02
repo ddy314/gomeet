@@ -155,7 +155,7 @@ func (e *PipeWireEncoder) Encode(ctx context.Context, o Options, node uint32, re
 func (e *PipeWireEncoder) pipe(ctx context.Context, o Options, node uint32, mode string, fd *os.File, emit func([]byte)) error {
 	defer fd.Close()
 	if e.native != nil {
-		src := fmt.Sprintf("pipewiresrc fd=%d path=%d do-timestamp=true keepalive-time=100 ! queue name=screenqueue max-size-buffers=2 max-size-time=0 max-size-bytes=0 leaky=downstream ! ", fd.Fd(), node)
+		src := fmt.Sprintf("pipewiresrc fd=%d path=%d do-timestamp=true keepalive-time=100 ! queue name=screenqueue max-size-buffers=1 max-size-time=0 max-size-bytes=0 leaky=downstream ! ", fd.Fd(), node)
 		timeout := 3 * time.Second
 		if mode == "gl" {
 			timeout = 1100 * time.Millisecond
@@ -165,7 +165,7 @@ func (e *PipeWireEncoder) pipe(ctx context.Context, o Options, node uint32, mode
 	child, cancel := context.WithCancel(ctx)
 	defer cancel()
 	args := []string{"-q", "pipewiresrc", "fd=3", fmt.Sprintf("path=%d", node), "do-timestamp=true", "keepalive-time=100",
-		"!", "queue", "max-size-buffers=2", "max-size-time=0", "max-size-bytes=0", "leaky=downstream", "!"}
+		"!", "queue", "max-size-buffers=1", "max-size-time=0", "max-size-bytes=0", "leaky=downstream", "!"}
 	args = append(args, gstEncoder(o, mode, o.gop(), e.multipart)...)
 	cmd := exec.CommandContext(child, e.path, args...)
 	cmd.ExtraFiles = []*os.File{fd}

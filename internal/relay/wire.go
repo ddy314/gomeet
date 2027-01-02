@@ -136,17 +136,27 @@ func Dial(ctx context.Context, e Endpoint) (*Conn, error) {
 	return &Conn{stream: c, tcp: c, v2: c.(*tls.Conn).ConnectionState().NegotiatedProtocol == binaryALPN}, nil
 }
 
-// RelayRTT reports the smoothed QUIC path RTT in milliseconds. A TCP
-// fallback has no equivalent sample and is displayed as unavailable.
-func (c *Conn) RelayRTT() int {
-	if c == nil || c.udp == nil {
-		return 0
+// PathStats describes the entire local connection to the relay, including
+// audio, control and retransmissions. TCP does not expose QUIC counters.
+type PathStats struct {
+	Protocol           string
+	RTTMillis          int
+	Window, Sent, Lost uint64
+}
+
+func (c *Conn) PathStats() PathStats {
+	if c == nil {
+		return PathStats{}
+	}
+	if c.udp == nil {
+		return PathStats{Protocol: "TCP"}
 	}
 	s := c.udp.ConnectionStats()
-	if s.SmoothedRTT <= 0 {
-		return 0
+	p := PathStats{Protocol: "QUIC", Window: s.CongestionWindow, Sent: s.PacketsSent, Lost: s.PacketsLost}
+	if s.SmoothedRTT > 0 {
+		p.RTTMillis = max(1, int(s.SmoothedRTT.Round(time.Millisecond).Milliseconds()))
 	}
-	return max(1, int(s.SmoothedRTT.Round(time.Millisecond).Milliseconds()))
+	return p
 }
 
 func (c *Conn) TCP() bool { return c.tcp != nil }

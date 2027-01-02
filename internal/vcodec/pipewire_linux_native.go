@@ -83,18 +83,21 @@ func (g *nativeGST) run(ctx context.Context, src string, o Options, mode string,
 		return err
 	}
 	args := gstEncoderChain(o, mode, gop)
-	pipeline := src + strings.Join(args, " ") + " appsink name=output max-buffers=2 sync=false enable-last-sample=false"
+	// Only raw input may be replaced. Keep one compressed picture in
+	// reserve for the desktop, without dropping H.264 references.
+	depth := "1"
+	if o.Camera {
+		depth = "2"
+	}
+	pipeline := src + strings.Join(args, " ") + " appsink name=output max-buffers=" + depth + " sync=false enable-last-sample=false"
 	h := g.open(pipeline)
 	if h == 0 {
 		return errors.New("GStreamer encoder unavailable")
 	}
 	defer g.close(h)
-	var meter *CaptureMeter
-	var prev [4]uint32
 	if ctl, _ := ctx.Value(controlKey{}).(*Control); ctl != nil && ctl.Capture != nil && g.counts != nil && !o.Camera {
-		meter = ctl.Capture
-		meter.mode.Store(&mode)
-		defer meter.mode.Store(nil)
+		detach := ctl.Capture.attach(mode, func(out *uint32) { g.counts(h, out) })
+		defer detach()
 	}
 	var updates <-chan Update
 	if g.update(h, 0, 0) != 0 {
@@ -122,14 +125,6 @@ func (g *nativeGST) run(ctx context.Context, src string, o Options, mode string,
 		default:
 		}
 		n := g.pull(h, &data)
-		if meter != nil {
-			var counts [4]uint32
-			g.counts(h, &counts[0])
-			for i, v := range counts {
-				meter.counts[i].Add(int64(v - prev[i]))
-			}
-			prev = counts
-		}
 		switch {
 		case n == 0:
 			if first && time.Now().After(deadline) {

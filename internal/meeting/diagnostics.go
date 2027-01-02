@@ -5,6 +5,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ddy314/gomeet/internal/relay"
 	"github.com/ddy314/gomeet/internal/vcodec"
 )
 
@@ -16,10 +17,13 @@ type LinkStats struct {
 	ReceiveFPS, GapMS              int
 	SendFPS, SendKbps, BlockMS     int
 	Remote                         bool
-	// Capture backend and counters always stay local.
-	Capture                           vcodec.CaptureRates
-	TargetFPS, Level, PaceMS, WriteMS int
-	Late, Expired, Refresh            int
+	// Transport and capture counters always stay local.
+	Protocol                              string
+	WindowBytes, SentPackets, LostPackets uint64
+	HasInterval                           bool
+	Capture                               vcodec.CaptureRates
+	TargetFPS, Level, PaceMS, WriteMS     int
+	Late, Expired, Refresh                int
 }
 
 const (
@@ -60,8 +64,24 @@ type linkMeter struct {
 	late, expired, refresh int
 	next, last             time.Time
 	stats                  LinkStats
+	previous               relay.PathStats
 	source                 *publisher
 	picture                *Picture
+}
+
+// QUIC can retract losses after late acknowledgements. Keep the raw
+// baseline, and never report an unsigned wrap or a lifetime first sample.
+func (m *linkMeter) samplePath(path relay.PathStats) {
+	prev := m.previous
+	m.previous = path
+	s := &m.stats
+	s.Protocol, s.RelayMS, s.WindowBytes = path.Protocol, path.RTTMillis, path.Window
+	s.HasInterval = path.Protocol == "QUIC" && prev.Protocol == path.Protocol && path.Sent >= prev.Sent
+	s.SentPackets, s.LostPackets = 0, 0
+	if s.HasInterval {
+		s.SentPackets = path.Sent - prev.Sent
+		s.LostPackets = path.Lost - min(path.Lost, prev.Lost)
+	}
 }
 
 func (m *linkMeter) reportSize() int {
@@ -95,7 +115,7 @@ func (r *room) sampleLinks(now time.Time) {
 		if now.Sub(m.last) > statsTTL {
 			*st = LinkStats{}
 		}
-		st.RelayMS = r.conn.RelayRTT()
+		m.samplePath(r.conn.PathStats())
 		var marker uint64
 		var fps, gap int
 		if pic != nil {

@@ -137,6 +137,7 @@ type videoQueue struct {
 	pace           *rate.Limiter
 	sharing        atomic.Bool
 	protectedUntil atomic.Int64
+	stalledUntil   atomic.Int64
 }
 
 // Protect speech retransmissions. Do not put a second packet limiter
@@ -214,6 +215,12 @@ func (q *videoQueue) write(ctx context.Context, m videoMessage, reduced *rate.Li
 	// Exclude both local pacers from the transport's busy time.
 	busy := time.Since(start)
 	q.writeTime.Add(int64(busy))
+	// Even with idle local pacers, a blocked ordered stream can accumulate
+	// several hundred ms of obsolete pictures. Bound the work ahead of
+	// capture without discarding any H.264 references or changing the preset.
+	if m.kind == screen && busy >= time.Second/30 {
+		q.stalledUntil.Store(start.Add(busy + time.Second).UnixMilli())
+	}
 	if m.kind == screen && m.path != nil {
 		m.path.screenPace.Add(int64(start.Sub(beforePace)))
 		m.path.screenWrite.Add(int64(busy))
@@ -226,6 +233,9 @@ func (q *videoQueue) write(ctx context.Context, m videoMessage, reduced *rate.Li
 // byte limiter, falsely signalling congestion on every large keyframe.
 // Leave burst space for both tracks so Pion never blocks speech.
 func (q *videoQueue) backlog(now time.Time) int {
+	if q.sharing.Load() && now.UnixMilli() < q.stalledUntil.Load() {
+		return 1
+	}
 	limit := int(q.pace.Limit())
 	if q.reduceCamera(now) {
 		limit = min(limit, 95)

@@ -24,11 +24,22 @@ func linkLines(l meeting.LinkStats, sending bool) []string {
 	if !sending || l.Remote {
 		received = fmt.Sprintf("%d 帧/秒　最大帧间隔 %s", l.ReceiveFPS, latency(l.GapMS))
 	}
-	return []string{
+	lines := []string{
 		fmt.Sprintf("本机到中继 %s　对方到中继 %s　画面确认 %s", latency(l.RelayMS), latency(l.PeerRelayMS), latency(l.FrameRTT)),
 		"编码　" + sent,
 		"解码　" + received,
 	}
+	switch l.Protocol {
+	case "TCP":
+		lines = append(lines, "本机到中继 TCP · 无 QUIC 统计")
+	case "QUIC":
+		line := fmt.Sprintf("本机到中继 QUIC · 发送窗口 %.1f KiB", float64(l.WindowBytes)/1024)
+		if l.HasInterval {
+			line += fmt.Sprintf(" · 发出 %d 包 · 判丢 %d 包", l.SentPackets, l.LostPackets)
+		}
+		lines = append(lines, line)
+	}
+	return lines
 }
 
 // Build a short, in-memory history. No participant names, invite codes,
@@ -105,7 +116,7 @@ func (a *app) linkButton() {
 				}
 			})
 		})
-		ui.Text("中继数据为往返时间。画面确认从编码完成算到收到对端组帧回执，不含采集、解码和显示。静止画面的帧间隔也可能较长。").Style(s.TextColor(light), s.FontSize(13))
+		ui.Text("中继数据为往返时间。画面确认从编码完成算到收到对端组帧回执，不含采集、解码和显示。判丢统计本机整条连接，含重传，可能跨采样周期。").Style(s.TextColor(light), s.FontSize(13))
 		copied := ui.NewSignal("复制最近 30 条")
 		ui.Row().Style(s.Gap(10), s.Justify(s.End)).Children(func() {
 			ui.Button(copied.Get).Style(subtle, s.Height(40)).OnClick(func() {

@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ddy314/gomeet/internal/relay"
 	"github.com/ddy314/gomeet/internal/vcodec"
 	"golang.org/x/time/rate"
 )
@@ -144,5 +145,34 @@ func TestScreenDetails(t *testing.T) {
 	b.sampleLinks(now.Add(6 * time.Second))
 	if got := pb.diagnostics.stats; got.Remote || got.TargetFPS != 0 || got.PaceMS != 0 {
 		t.Fatal("stale sender details", got)
+	}
+}
+
+func TestLocalPathCounters(t *testing.T) {
+	var m linkMeter
+	p := relay.PathStats{Protocol: "QUIC", RTTMillis: 45, Window: 40000, Sent: 1000, Lost: 30}
+	m.samplePath(p)
+	if m.stats.HasInterval || m.stats.SentPackets != 0 || m.stats.RelayMS != 45 {
+		t.Fatal(m.stats)
+	}
+	p.Sent, p.Lost, p.Window = 1088, 47, 4538
+	m.stats = LinkStats{} // stale peer, still sampling local connection
+	m.samplePath(p)
+	if !m.stats.HasInterval || m.stats.SentPackets != 88 || m.stats.LostPackets != 17 || m.stats.WindowBytes != 4538 {
+		t.Fatal(m.stats)
+	}
+	p.Lost = 46
+	m.samplePath(p)
+	if m.stats.LostPackets != 0 {
+		t.Fatal(m.stats)
+	}
+	p.Lost++
+	m.samplePath(p)
+	if m.stats.LostPackets != 1 {
+		t.Fatal(m.stats)
+	}
+	m.samplePath(relay.PathStats{Protocol: "TCP"})
+	if m.stats != (LinkStats{Protocol: "TCP"}) {
+		t.Fatal(m.stats)
 	}
 }
