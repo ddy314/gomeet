@@ -317,21 +317,3 @@ func adapt(o vcodec.Options, level int) vcodec.Options {
 	}
 	return o
 }
-
-// A keyframe must encode the whole desktop even when only the cursor
-// moved. Give the codec room for one detailed refresh without raising the
-// transport budget. The bounded writer stalls the encoder, so capture can
-// discard stale input frames. Bound the excess for large meetings.
-func encoderOptions(o vcodec.Options) vcodec.Options {
-	if !o.Camera {
-		ideal := 720000
-		switch o.Height {
-		case 1080:
-			ideal = 1200000
-		case 1440:
-			ideal = 2000000
-		}
-		o.Bitrate = max(o.Bitrate, min(ideal, 3*o.Bitrate))
-	}
-	return o
-}

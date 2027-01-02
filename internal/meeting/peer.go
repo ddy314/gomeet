@@ -19,14 +19,15 @@ var voiceCodec = webrtc.RTPCodecCapability{
 }
 
 type signal struct {
-	ScreenStats bool                       `json:"screenStats1,omitempty"`
-	VideoRepair bool                       `json:"videoRepair4,omitempty"`
-	Adaptive    bool                       `json:"adaptive3,omitempty"`
-	VoiceRepair bool                       `json:"voiceRepair,omitempty"`
-	VideoSync   bool                       `json:"videoSync,omitempty"`
-	Video       *videoStatus               `json:"video,omitempty"`
-	Description *webrtc.SessionDescription `json:"description,omitempty"`
-	Candidate   *webrtc.ICECandidateInit   `json:"candidate,omitempty"`
+	ScreenDetails bool                       `json:"screenStats2,omitempty"`
+	ScreenStats   bool                       `json:"screenStats1,omitempty"`
+	VideoRepair   bool                       `json:"videoRepair4,omitempty"`
+	Adaptive      bool                       `json:"adaptive3,omitempty"`
+	VoiceRepair   bool                       `json:"voiceRepair,omitempty"`
+	VideoSync     bool                       `json:"videoSync,omitempty"`
+	Video         *videoStatus               `json:"video,omitempty"`
+	Description   *webrtc.SessionDescription `json:"description,omitempty"`
+	Candidate     *webrtc.ICECandidateInit   `json:"candidate,omitempty"`
 }
 
 type peer struct {
@@ -187,7 +188,7 @@ func (r *room) describe(p *peer, desc webrtc.SessionDescription) error {
 	if err := p.pc.SetLocalDescription(desc); err != nil {
 		return err
 	}
-	return r.send(toPeer(p.ID, signal{Description: &desc, Video: r.videoStatus(), VoiceRepair: true, VideoSync: true, Adaptive: true, VideoRepair: true, ScreenStats: true}))
+	return r.send(toPeer(p.ID, signal{Description: &desc, Video: r.videoStatus(), VoiceRepair: true, VideoSync: true, Adaptive: true, VideoRepair: true, ScreenStats: true, ScreenDetails: true}))
 }
 
 func (r *room) negotiate(p *peer, data json.RawMessage) error {
@@ -216,6 +217,7 @@ func (r *room) negotiate(p *peer, data json.RawMessage) error {
 		return errors.New("意外的会话描述")
 	}
 	p.diagnostics.enabled = s.ScreenStats
+	p.diagnostics.details = s.ScreenStats && s.ScreenDetails
 	p.voice.enabled.Store(s.VoiceRepair)
 	p.net.repair.Store(s.VideoRepair)
 	p.net.enabled.Store(s.Adaptive && s.VoiceRepair && !p.ordered)

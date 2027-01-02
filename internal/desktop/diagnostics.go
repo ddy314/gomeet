@@ -45,7 +45,13 @@ func linkReport(st *meeting.State) string {
 			role = "发送"
 		}
 		fmt.Fprintf(&b, "#%d 本机%s　%s\n", i+1, role, strings.Join(linkLines(p.Link, sending), "　"))
-		if l := p.Link; sending && l.TargetFPS > 0 {
+		if c := p.Link.Capture; sending && c.Mode != "" {
+			fmt.Fprintf(&b, "  PipeWire %s · 输入 %d · 出队 %d · 限帧后 %d · 输入同序号 %d 帧/秒\n", c.Mode, c.Input, c.Queued, c.Selected, c.Repeated)
+		}
+		if l := p.Link; (sending || l.Remote) && l.TargetFPS > 0 {
+			if !sending {
+				b.WriteString("  对方发送端")
+			}
 			fmt.Fprintf(&b, "  拥塞等级 %d · 上限 %d 帧/秒 · 共享限速等待累计 %d ms · 写入累计 %d ms · 视频迟到 %d · 过期 %d · 共享刷新请求 %d\n",
 				l.Level, l.TargetFPS, l.PaceMS, l.WriteMS, l.Late, l.Expired, l.Refresh)
 		}

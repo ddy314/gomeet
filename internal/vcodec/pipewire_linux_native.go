@@ -16,6 +16,7 @@ import (
 
 type nativeGST struct {
 	pipewire bool
+	counts   func(uintptr, *uint32)
 	update   func(uintptr, uint32, int32) int32
 	init     func() int32
 	open     func(string) uintptr
@@ -31,6 +32,8 @@ var loadGST = sync.OnceValue(func() *nativeGST {
 	}) {
 		return nil
 	}
+	// Older packaged libraries still support capture without counters.
+	loadBindings("libgomeet-gst", map[string]any{"gst_counts": &g.counts})
 	status := g.init()
 	g.pipewire = status == 2
 	if status == 0 {
@@ -86,6 +89,13 @@ func (g *nativeGST) run(ctx context.Context, src string, o Options, mode string,
 		return errors.New("GStreamer encoder unavailable")
 	}
 	defer g.close(h)
+	var meter *CaptureMeter
+	var prev [4]uint32
+	if ctl, _ := ctx.Value(controlKey{}).(*Control); ctl != nil && ctl.Capture != nil && g.counts != nil && !o.Camera {
+		meter = ctl.Capture
+		meter.mode.Store(&mode)
+		defer meter.mode.Store(nil)
+	}
 	var updates <-chan Update
 	if g.update(h, 0, 0) != 0 {
 		var stop func()
@@ -112,6 +122,14 @@ func (g *nativeGST) run(ctx context.Context, src string, o Options, mode string,
 		default:
 		}
 		n := g.pull(h, &data)
+		if meter != nil {
+			var counts [4]uint32
+			g.counts(h, &counts[0])
+			for i, v := range counts {
+				meter.counts[i].Add(int64(v - prev[i]))
+			}
+			prev = counts
+		}
 		switch {
 		case n == 0:
 			if first && time.Now().After(deadline) {

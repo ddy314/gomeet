@@ -228,12 +228,12 @@ func TestDetailLossAndRecovery(t *testing.T) {
 		r.checkPaths(now)
 		o := src.opts
 		seen[r.control.level] = true
-		want := [4][3]int{{1440, 60, 6200000}, {1440, 30, 4000000}, {1440, 15, 2000000}, {1440, 6, 2000000}}
+		want := [4][3]int{{1440, 60, 6200000}, {1440, 30, 4000000}, {1440, 15, 2000000}, {1440, 6, 720000}}
 		if [3]int{o.Height, o.FPS, o.Bitrate} != want[r.control.level] {
 			t.Fatalf("tier %d: %+v", r.control.level, o)
 		}
 		if r.control.level == 3 && r.vq.bytes.Limit() != 160000 {
-			t.Fatal("encoder refresh budget leaked into network pacer", r.vq.bytes.Limit())
+			t.Fatal("unexpected constrained pacer rate", r.vq.bytes.Limit())
 		}
 		if i == 31 && r.control.level != 3 {
 			t.Fatal("failed to cut rate during sustained loss")
@@ -265,10 +265,9 @@ func TestFixedScreenResolution(t *testing.T) {
 						got.Bitrate*base.FPS < base.Bitrate*got.FPS {
 						t.Fatalf("quality=%d viewers=%d camera=%t level=%d: base=%+v prev=%+v got=%+v", quality, n, both, level, base, prev, got)
 					}
-					enc := encoderOptions(got)
-					if enc.Width != base.Width || enc.Height != base.Height || enc.FPS != got.FPS ||
-						enc.Bitrate < got.Bitrate || enc.Bitrate > 3*got.Bitrate {
-						t.Fatalf("invalid screen encoder settings: path=%+v encoder=%+v", got, enc)
+					src := &publisher{kind: screen, quality: quality, adjust: make(chan vcodec.Options, 1)}
+					if target := src.resize(n, both, level); src.opts != got || target != got.Bitrate {
+						t.Fatalf("screen encoder and path must agree: path=%+v encoder=%+v target=%d", got, src.opts, target)
 					}
 					prev = got
 				}

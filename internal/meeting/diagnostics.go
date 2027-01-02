@@ -4,6 +4,8 @@ import (
 	"encoding/binary"
 	"sync/atomic"
 	"time"
+
+	"github.com/ddy314/gomeet/internal/vcodec"
 )
 
 // LinkStats is scoped to a single viewer. FrameRTT is measured from
@@ -14,15 +16,17 @@ type LinkStats struct {
 	ReceiveFPS, GapMS              int
 	SendFPS, SendKbps, BlockMS     int
 	Remote                         bool
-	// Sender-local details for the copied report. Never put them on the wire.
+	// Capture backend and counters always stay local.
+	Capture                           vcodec.CaptureRates
 	TargetFPS, Level, PaceMS, WriteMS int
 	Late, Expired, Refresh            int
 }
 
 const (
-	statsTag    = "\xf9GS1"
-	statsLength = 26
-	statsTTL    = 4 * time.Second
+	statsTag           = "\xf9GS1"
+	statsLength        = 26
+	statsDetailsLength = statsLength + 7*2
+	statsTTL           = 4 * time.Second
 )
 
 type screenMeter struct {
@@ -51,13 +55,20 @@ func ageMS(mark uint64, now time.Time) uint32 {
 }
 
 type linkMeter struct {
-	enabled                bool
+	enabled, details       bool
 	lastAck                uint32
 	late, expired, refresh int
 	next, last             time.Time
 	stats                  LinkStats
 	source                 *publisher
 	picture                *Picture
+}
+
+func (m *linkMeter) reportSize() int {
+	if m.details {
+		return statsDetailsLength
+	}
+	return statsLength
 }
 
 func (r *room) sampleLinks(now time.Time) {
@@ -70,7 +81,7 @@ func (r *room) sampleLinks(now time.Time) {
 				p.net.screenPace.Store(0)
 				p.net.screenWrite.Store(0)
 			}
-			*m = linkMeter{enabled: m.enabled, source: src, picture: pic}
+			*m = linkMeter{enabled: m.enabled, details: m.details, source: src, picture: pic}
 		}
 		if (src == nil && pic == nil) || now.Before(m.next) {
 			continue
@@ -103,6 +114,7 @@ func (r *room) sampleLinks(now time.Time) {
 		if src != nil {
 			sample := src.screenStats(now)
 			st.SendFPS, st.SendKbps, st.BlockMS = sample.FPS, sample.Kbps, sample.BlockMS
+			st.Capture = sample.Capture
 			st.TargetFPS, st.Level = src.opts.FPS, r.control.level
 			st.PaceMS = int(time.Duration(p.net.screenPace.Swap(0)).Milliseconds())
 			st.WriteMS = int(time.Duration(p.net.screenWrite.Swap(0)).Milliseconds())
@@ -112,7 +124,7 @@ func (r *room) sampleLinks(now time.Time) {
 		if !m.enabled {
 			continue
 		}
-		b := make([]byte, statsLength)
+		b := make([]byte, m.reportSize())
 		copy(b, statsTag)
 		for i, n := range []int{st.RelayMS, fps, gap, st.SendFPS, st.SendKbps, st.BlockMS, st.FrameRTT} {
 			binary.BigEndian.PutUint16(b[4+2*i:], uint16(min(65535, n)))
@@ -121,13 +133,19 @@ func (r *room) sampleLinks(now time.Time) {
 			binary.BigEndian.PutUint32(b[18:], uint32(marker>>32))
 			binary.BigEndian.PutUint32(b[22:], ageMS(marker, now))
 		}
+		// A viewer never echoes the presenter's measurements back.
+		if m.details && src != nil {
+			for i, n := range [...]int{st.TargetFPS, st.Level, st.PaceMS, st.WriteMS, st.Late, st.Expired, st.Refresh} {
+				binary.BigEndian.PutUint16(b[statsLength+2*i:], uint16(min(65535, n)))
+			}
+		}
 		r.repairMedia(p, b, 0)
 	}
 }
 
 func (r *room) receiveStats(p *peer, b []byte, now time.Time) {
 	m := &p.diagnostics
-	if !m.enabled || len(b) != statsLength || now.Sub(m.last) < 250*time.Millisecond {
+	if !m.enabled || len(b) != m.reportSize() || now.Sub(m.last) < 250*time.Millisecond {
 		return
 	}
 	if m.source == nil && m.picture == nil {
@@ -160,5 +178,10 @@ func (r *room) receiveStats(p *peer, b []byte, now time.Time) {
 	}
 	if m.picture != nil && m.source == nil {
 		st.SendFPS, st.SendKbps, st.BlockMS, st.FrameRTT = read(3), read(4), read(5), read(6)
+		if m.details {
+			detail := func(i int) int { return int(binary.BigEndian.Uint16(b[statsLength+2*i:])) }
+			st.TargetFPS, st.Level, st.PaceMS, st.WriteMS = detail(0), detail(1), detail(2), detail(3)
+			st.Late, st.Expired, st.Refresh = detail(4), detail(5), detail(6)
+		}
 	}
 }

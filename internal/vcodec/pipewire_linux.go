@@ -66,7 +66,27 @@ func gstEncoderChain(o Options, backend string, gop int) []string {
 	dim := fmt.Sprintf(",width=%d,height=%d,pixel-aspect-ratio=1/1,colorimetry=bt601", o.Width, o.Height)
 	rate := fmt.Sprintf("bitrate=%d", o.Bitrate/1000)
 	key := "gop-size=" + strconv.Itoa(gop)
-	args := []string{"videorate", "drop-only=true", "max-rate=" + strconv.Itoa(o.FPS), "!"}
+	args := []string{"videorate", "name=limiter", "drop-only=true", "max-rate=" + strconv.Itoa(o.FPS), "!"}
+	if !o.Camera {
+		// For 0/1 (variable) portal streams max-rate alone negotiates
+		// 0/1 all the way to NVENC and passes every buffer. Prefer the
+		// requested rate, but allow fixed-rate sources slower than it.
+		// drop-only never invents duplicate desktop frames.
+		// Put both constraints in a single filter. gst_parse_launch
+		// cannot parse two adjacent caps expressions.
+		raw := "video/x-raw(ANY)"
+		if backend == "gl" {
+			raw = "video/x-raw(memory:DMABuf)"
+		}
+		fps := strconv.Itoa(o.FPS) + "/1"
+		caps := raw + ",framerate=" + fps
+		if o.FPS > 1 {
+			caps += ";" + raw + ",framerate=(fraction)[1/1," + fps + "]"
+		}
+		args = append(args, caps, "!")
+	} else if backend == "gl" {
+		args = append(args, "video/x-raw(memory:DMABuf)", "!")
+	}
 	switch backend {
 	case "va":
 		// vapostproc negotiates DMA-BUF where available, and can also
@@ -77,7 +97,7 @@ func gstEncoderChain(o Options, backend string, gop int) []string {
 		if backend == "gl" {
 			// Require an actual DMA-BUF here. Falling back to shared memory
 			// should skip GL and use the simpler CUDA upload below.
-			args = append(args, "video/x-raw(memory:DMABuf)", "!", "glupload", "!", "glcolorconvert", "!", "video/x-raw(memory:GLMemory),format=RGBA", "!")
+			args = append(args, "glupload", "!", "glcolorconvert", "!", "video/x-raw(memory:GLMemory),format=RGBA", "!")
 		}
 		args = append(args, "cudaupload", "!", "cudaconvertscale", "add-borders=true", "!",
 			"video/x-raw(memory:CUDAMemory),format=NV12"+dim, "!",
@@ -135,7 +155,7 @@ func (e *PipeWireEncoder) Encode(ctx context.Context, o Options, node uint32, re
 func (e *PipeWireEncoder) pipe(ctx context.Context, o Options, node uint32, mode string, fd *os.File, emit func([]byte)) error {
 	defer fd.Close()
 	if e.native != nil {
-		src := fmt.Sprintf("pipewiresrc fd=%d path=%d do-timestamp=true keepalive-time=100 ! queue max-size-buffers=2 max-size-time=0 max-size-bytes=0 leaky=downstream ! ", fd.Fd(), node)
+		src := fmt.Sprintf("pipewiresrc fd=%d path=%d do-timestamp=true keepalive-time=100 ! queue name=screenqueue max-size-buffers=2 max-size-time=0 max-size-bytes=0 leaky=downstream ! ", fd.Fd(), node)
 		timeout := 3 * time.Second
 		if mode == "gl" {
 			timeout = 1100 * time.Millisecond

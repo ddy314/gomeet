@@ -34,6 +34,9 @@ func TestLinkReport(t *testing.T) {
 	pic.meter.peak.Store(112)
 	b.sampleLinks(start.Add(time.Second))
 	report := (<-b.media).Packet
+	if len(report) != 26 {
+		t.Fatalf("legacy report length %d", len(report))
+	}
 	for n := range len(report) {
 		a.receiveStats(pa, report[:n], start)
 	}
@@ -84,5 +87,56 @@ func TestDesktopBurstBounds(t *testing.T) {
 	r.rebalance()
 	if r.vq.pace.Burst() != 18 || r.vq.bytes.Burst() != 32000 {
 		t.Fatal("did not return to constrained burst limits")
+	}
+}
+
+func TestScreenDetails(t *testing.T) {
+	a, pa := repairRoom()
+	b, pb := repairRoom()
+	a.peers = map[string]*peer{"viewer": pa}
+	b.peers = map[string]*peer{"presenter": pb}
+	a.sources[screen] = &publisher{kind: screen, opts: vcodec.Options{FPS: 6}, stats: ScreenStats{
+		Capture: vcodec.CaptureRates{Mode: "cuda", Input: 165}, FPS: 4, BlockMS: 577,
+	}}
+	b.sources[screen] = nil
+	pa.video[screen].Store(nil)
+	pa.diagnostics = linkMeter{enabled: true, details: true}
+	pb.diagnostics = linkMeter{enabled: true, details: true}
+	a.control.level = 3
+	now := time.Now()
+	a.sampleLinks(now)
+	<-a.media
+	b.sampleLinks(now)
+	<-b.media
+	a.sources[screen].blocked.Store(577)
+	a.sources[screen].frames.Add(4)
+	pa.net.screenPace.Store(int64(571 * time.Millisecond))
+	pa.net.screenWrite.Store(int64(6 * time.Millisecond))
+	pa.diagnostics.late, pa.diagnostics.expired, pa.diagnostics.refresh = 9, 2, 1
+	a.sampleLinks(now.Add(time.Second))
+	packet := (<-a.media).Packet
+	if len(packet) != 40 {
+		t.Fatalf("wrong extended length %d", len(packet))
+	}
+	for n := range len(packet) {
+		b.receiveStats(pb, packet[:n], now.Add(time.Second))
+	}
+	if pb.diagnostics.stats.Remote {
+		t.Fatal("truncated extension accepted")
+	}
+	b.receiveStats(pb, packet, now.Add(time.Second))
+	s := pb.diagnostics.stats
+	if !s.Remote || s.TargetFPS != 6 || s.Level != 3 || s.PaceMS != 571 || s.WriteMS != 6 || s.Late != 9 || s.Expired != 2 || s.Refresh != 1 || s.BlockMS != 577 || s.Capture != (vcodec.CaptureRates{}) {
+		t.Fatal(s)
+	}
+	b.sampleLinks(now.Add(2 * time.Second))
+	for _, v := range (<-b.media).Packet[statsLength:] {
+		if v != 0 {
+			t.Fatal("viewer echoed sender counters")
+		}
+	}
+	b.sampleLinks(now.Add(6 * time.Second))
+	if got := pb.diagnostics.stats; got.Remote || got.TargetFPS != 0 || got.PaceMS != 0 {
+		t.Fatal("stale sender details", got)
 	}
 }

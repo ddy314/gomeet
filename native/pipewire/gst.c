@@ -9,6 +9,8 @@ typedef struct {
     GstAppSink *sink;
     GstBus *bus;
     GstElement *encoder;
+    gint counts[4];
+    guint64 last_offset;
     guint request;
     GstSample *sample;
     GstMapInfo map;
@@ -41,6 +43,43 @@ void gm_gst_close(Capture *c) {
     g_free(c);
 }
 
+// These counters only see buffer events. No pixels cross the ABI.
+static GstPadProbeReturn count_buffer(GstPad *pad, GstPadProbeInfo *info, gpointer count) {
+    (void)pad;
+    (void)info;
+    g_atomic_int_inc((gint *)count);
+    return GST_PAD_PROBE_OK;
+}
+
+// Only the screenqueue sink's streaming thread accesses last_offset.
+// pipewiresrc can give keepalives a new timestamp but the same offset.
+static GstPadProbeReturn count_input(GstPad *pad, GstPadProbeInfo *info, gpointer data) {
+    Capture *c = data;
+    GstBuffer *buffer = GST_PAD_PROBE_INFO_BUFFER(info);
+    if (GST_BUFFER_OFFSET_IS_VALID(buffer) && GST_BUFFER_OFFSET(buffer) == c->last_offset)
+        g_atomic_int_inc(&c->counts[3]);
+    c->last_offset = GST_BUFFER_OFFSET(buffer);
+    return count_buffer(pad, info, &c->counts[0]);
+}
+
+static void watch(Capture *c, const char *element, const char *name, unsigned index) {
+    GstElement *e = gst_bin_get_by_name(GST_BIN(c->pipe), element);
+    if (!e) return;
+    GstPad *pad = gst_element_get_static_pad(e, name);
+    if (pad) {
+        if (index == 0)
+            gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_BUFFER, count_input, c, NULL);
+        else
+            gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_BUFFER, count_buffer, &c->counts[index], NULL);
+        gst_object_unref(pad);
+    }
+    gst_object_unref(e);
+}
+
+void gm_gst_counts(Capture *c, uint32_t *counts) {
+    for (guint i = 0; i < G_N_ELEMENTS(c->counts); i++) counts[i] = (uint32_t)g_atomic_int_get(&c->counts[i]);
+}
+
 // Only internally constructed pipeline descriptions and portal file
 // descriptors are accepted by the Go wrapper.
 Capture *gm_gst_open(const char *description) {
@@ -49,6 +88,10 @@ Capture *gm_gst_open(const char *description) {
     c->pipe = gst_parse_launch_full(description, NULL, GST_PARSE_FLAG_FATAL_ERRORS, &e);
     if (e) { g_error_free(e); goto fail; }
     if (!c->pipe || !GST_IS_BIN(c->pipe)) goto fail;
+    c->last_offset = GST_BUFFER_OFFSET_NONE;
+    watch(c, "screenqueue", "sink", 0);
+    watch(c, "limiter", "sink", 1);
+    watch(c, "limiter", "src", 2);
     c->sink = GST_APP_SINK(gst_bin_get_by_name(GST_BIN(c->pipe), "output"));
     c->encoder = gst_bin_get_by_name(GST_BIN(c->pipe), "encoder");
     c->bus = gst_element_get_bus(c->pipe);

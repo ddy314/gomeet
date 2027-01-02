@@ -184,12 +184,14 @@ type screenInput func(context.Context, capture.Source, int, func(*image.RGBA)) e
 // ScreenStats separates the current quality ceiling from actual H.264
 // output. Neither depends on the size of the viewer's window.
 type ScreenStats struct {
+	Capture            vcodec.CaptureRates
 	MaxHeight, MaxFPS  int
 	Reduced            bool
 	FPS, Kbps, BlockMS int
 }
 
 type publisher struct {
+	capture                vcodec.CaptureMeter
 	kind                   int
 	src                    capture.Source
 	quality                Quality
@@ -219,6 +221,7 @@ func (v *publisher) screenStats(now time.Time) ScreenStats {
 	if v.measured.IsZero() {
 		v.measured = now
 	} else if elapsed := now.Sub(v.measured); elapsed >= time.Second {
+		v.stats.Capture = v.capture.Rates(elapsed)
 		v.stats.FPS = int(float64(v.frames.Swap(0))/elapsed.Seconds() + 0.5)
 		v.stats.BlockMS = int(v.blocked.Swap(0))
 		v.stats.Kbps = int(float64(v.bytes.Swap(0))*8/1000/elapsed.Seconds() + 0.5)
@@ -271,20 +274,22 @@ func options(kind int, q Quality, peers int, both bool) vcodec.Options {
 }
 
 func (v *publisher) resize(peers int, both bool, level int) int {
-	path := adapt(options(v.kind, v.quality, peers, both), level)
-	next := encoderOptions(path)
+	// The pacer already reserves headroom for keyframes and transport
+	// overhead. A higher sustained encoder target can block an entire
+	// refresh behind the local byte limiter even on an idle connection.
+	next := adapt(options(v.kind, v.quality, peers, both), level)
 	if next == v.opts {
-		return path.Bitrate
+		return next.Bitrate
 	}
 	previous := v.opts
 	v.opts = next
 	v.fps.Store(int32(next.FPS))
 	previous.Bitrate = next.Bitrate
 	if previous == next && v.control.Load().Apply(vcodec.Update{Bitrate: next.Bitrate}) {
-		return path.Bitrate
+		return next.Bitrate
 	}
 	v.replaceEncoder(next)
-	return path.Bitrate
+	return next.Bitrate
 }
 
 func (v *publisher) requestIDR() {
@@ -450,7 +455,7 @@ outer:
 				return
 			}
 			child, cancel := context.WithCancel(v.ctx)
-			ctl := new(vcodec.Control)
+			ctl := &vcodec.Control{Capture: &v.capture}
 			child = vcodec.WithControl(child, ctl)
 			v.control.Store(ctl)
 			stop = cancel

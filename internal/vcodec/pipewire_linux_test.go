@@ -3,11 +3,13 @@ package vcodec
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"image"
 	"image/color"
 	"image/draw"
 	"image/jpeg"
 	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -90,5 +92,69 @@ func TestV4L2JPEG(t *testing.T) {
 		if cameraJPEG(im, 8) {
 			t.Fatal("accepted invalid MJPEG")
 		}
+	}
+}
+
+func TestDesktopCadenceDMABuf(t *testing.T) {
+	args := gstEncoderChain(Options{Width: 640, Height: 360, FPS: 60, Bitrate: 1200000}, "gl", 60)
+	chain := strings.Join(args, " ")
+	if !strings.Contains(chain, "video/x-raw(memory:DMABuf),framerate=60/1;video/x-raw(memory:DMABuf),framerate=(fraction)[1/1,60/1] ! glupload") {
+		t.Fatal(chain)
+	}
+}
+
+// Screen portals can advertise a variable cadence (0/1) even on a
+// high-refresh monitor. Rate limiting must work without duplicating
+// sparse desktop updates or failing negotiation on slow fixed sources.
+func TestDesktopCadence(t *testing.T) {
+	if os.Getenv("GOMEET_TEST_GSTREAMER") != "1" {
+		t.Skip("requires packaged GStreamer")
+	}
+	e := probeNativeGST(t.Context(), "auto")
+	if e == nil || e.native.counts == nil {
+		t.Fatal("missing capture diagnostics")
+	}
+	for _, tc := range []struct {
+		input, limit int
+		variable     bool
+	}{
+		{165, 60, true}, {165, 15, true}, {60, 6, true}, {15, 60, true}, {15, 60, false}, {60, 60, false}, {60, 1, true},
+	} {
+		src := fmt.Sprintf("videotestsrc num-buffers=%d pattern=ball ! video/x-raw,format=BGRx,width=640,height=360,framerate=%d/1 ! queue name=screenqueue ! ", 2*tc.input, tc.input)
+		if tc.variable {
+			src += "capssetter caps=video/x-raw,framerate=(fraction)0/1,max-framerate=(fraction)165/1 ! "
+		}
+		o := Options{Width: 640, Height: 360, FPS: tc.limit, Bitrate: 1200000}
+		var meter CaptureMeter
+		ctx, cancel := context.WithTimeout(WithControl(t.Context(), &Control{Capture: &meter}), 5*time.Second)
+		count := 0
+		err := e.native.run(ctx, src, o, e.backend, o.gop(), 3*time.Second, func([]byte) { count++ })
+		cancel()
+		want := 2 * min(tc.input, tc.limit)
+		got := [3]int64{meter.counts[0].Load(), meter.counts[1].Load(), meter.counts[2].Load()}
+		t.Logf("%+v buffers=%v encoded=%d", tc, got, count)
+		if err != nil || count != want || got != [3]int64{int64(2 * tc.input), int64(2 * tc.input), int64(want)} {
+			t.Fatalf("want %d, err=%v", want, err)
+		}
+	}
+}
+
+func TestCaptureRates(t *testing.T) {
+	var m CaptureMeter
+	mode := "cuda"
+	m.mode.Store(&mode)
+	m.counts[0].Add(330)
+	m.counts[1].Add(155)
+	m.counts[2].Add(120)
+	m.counts[3].Add(16)
+	if got := m.Rates(2 * time.Second); got != (CaptureRates{Mode: "cuda", Input: 165, Queued: 78, Selected: 60, Repeated: 8}) {
+		t.Fatal(got)
+	}
+	if got := m.Rates(time.Second); got != (CaptureRates{Mode: "cuda"}) {
+		t.Fatal(got)
+	}
+	m.mode.Store(nil)
+	if got := m.Rates(time.Second); got != (CaptureRates{}) {
+		t.Fatal(got)
 	}
 }
