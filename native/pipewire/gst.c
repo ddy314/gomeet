@@ -1,4 +1,5 @@
 #include <stdint.h>
+#include <stdatomic.h>
 #include <gst/app/gstappsink.h>
 #include <gst/video/video-event.h>
 
@@ -10,6 +11,8 @@ typedef struct {
     GstBus *bus;
     GstElement *encoder;
     gint counts[4];
+    _Atomic gint64 pulled;
+    gboolean live_screen;
     guint64 last_offset;
     guint request;
     GstSample *sample;
@@ -62,13 +65,33 @@ static GstPadProbeReturn count_input(GstPad *pad, GstPadProbeInfo *info, gpointe
     return count_buffer(pad, info, &c->counts[0]);
 }
 
+// Hardware encoders can accept many more pictures even with a single
+// appsink slot. If the consumer still holds the previous access unit,
+// skip stale raw buffers *before* scaling and encoding. Allow 5 ms for
+// the normal copy and packetization path. PipeWire keepalives refresh
+// even a desktop that stops changing while the consumer is stalled.
+static GstPadProbeReturn admit_screen(GstPad *pad, GstPadProbeInfo *info, gpointer data) {
+    Capture *c = data;
+    gint64 pulled = atomic_load(&c->pulled);
+    if (pulled && g_get_monotonic_time() - pulled >= 5000)
+        return GST_PAD_PROBE_DROP;
+    return count_buffer(pad, info, &c->counts[1]);
+}
+
 static void watch(Capture *c, const char *element, const char *name, unsigned index) {
     GstElement *e = gst_bin_get_by_name(GST_BIN(c->pipe), element);
     if (!e) return;
     GstPad *pad = gst_element_get_static_pad(e, name);
     if (pad) {
-        if (index == 0)
+        if (index == 0) {
+            // Only the desktop configures a leaky screenqueue. Leave
+            // cameras, startup probes and lossless test sources alone.
+            gint leaky = 0;
+            g_object_get(e, "leaky", &leaky, NULL);
+            c->live_screen = leaky != 0;
             gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_BUFFER, count_input, c, NULL);
+        } else if (index == 1 && c->live_screen)
+            gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_BUFFER, admit_screen, c, NULL);
         else
             gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_BUFFER, count_buffer, &c->counts[index], NULL);
         gst_object_unref(pad);
@@ -84,6 +107,7 @@ void gm_gst_counts(Capture *c, uint32_t *counts) {
 // descriptors are accepted by the Go wrapper.
 Capture *gm_gst_open(const char *description) {
     Capture *c = g_new0(Capture, 1);
+    atomic_init(&c->pulled, 0);
     GError *e = NULL;
     c->pipe = gst_parse_launch_full(description, NULL, GST_PARSE_FLAG_FATAL_ERRORS, &e);
     if (e) { g_error_free(e); goto fail; }
@@ -106,6 +130,7 @@ fail:
 // Return one complete Annex B access unit borrowed until next pull/close.
 // 0: no frame yet, -1: EOS, -2: error.
 int gm_gst_pull(Capture *c, const uint8_t **data) {
+    if (c->live_screen) atomic_store(&c->pulled, 0);
     unmap(c);
     GstMessage *err = gst_bus_pop_filtered(c->bus, GST_MESSAGE_ERROR);
     if (err) {
@@ -121,6 +146,7 @@ int gm_gst_pull(Capture *c, const uint8_t **data) {
         gst_sample_unref(s);
         return -2;
     }
+    if (c->live_screen) atomic_store(&c->pulled, g_get_monotonic_time());
     c->sample = s;
     *data = c->map.data;
     if (!c->map.size || c->map.size > G_MAXINT) return -2;

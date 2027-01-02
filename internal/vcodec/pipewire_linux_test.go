@@ -178,14 +178,22 @@ func TestDesktopCadenceBlockedOutput(t *testing.T) {
 	src := "videotestsrc is-live=true pattern=ball ! video/x-raw,format=BGRx,width=640,height=360,framerate=60/1 ! queue name=screenqueue max-size-buffers=1 max-size-time=0 max-size-bytes=0 leaky=downstream ! "
 	o := Options{Width: 640, Height: 360, FPS: 60, Bitrate: 1200000}
 	var stalled CaptureRates
+	frames := 0
 	e.native.run(ctx, src, o, e.backend, o.gop(), 3*time.Second, func([]byte) {
-		meter.Rates(time.Second)
-		time.Sleep(400 * time.Millisecond)
-		stalled = meter.Rates(400 * time.Millisecond)
-		cancel()
+		frames++
+		switch frames {
+		case 1:
+			// Let any raw buffer already in flight reach the encoder.
+			time.Sleep(80 * time.Millisecond)
+			meter.Rates(time.Second)
+			time.Sleep(320 * time.Millisecond)
+			stalled = meter.Rates(320 * time.Millisecond)
+		case 12:
+			cancel()
+		}
 	})
 	t.Logf("during blocked emit: %+v", stalled)
-	if stalled.Input <= stalled.Selected || stalled.Mode != e.backend {
+	if frames != 12 || stalled.Input == 0 || stalled.Queued != 0 || stalled.Mode != e.backend {
 		t.Fatal("expected continuing raw input during backpressure")
 	}
 	if meter.Rates(time.Second) != (CaptureRates{}) {
